@@ -25,7 +25,8 @@ def test_admin_ingestion_run_requires_valid_admin_token(admin_token):
 
 def test_admin_ingestion_run_accepts_valid_token_and_waits(admin_token):
     status = MagicMock(running=False, sources=["mysql"])
-    with patch("app.main.get_ingestion_status", return_value=status), \
+    with patch("app.main.get_ingestion_status", new=AsyncMock(return_value=status)), \
+         patch("app.main.has_active_job", new=AsyncMock(return_value=False)), \
          patch("app.main._missing_models", new=AsyncMock(return_value=[])), \
          patch("app.main.ingest_tenant", new=AsyncMock(return_value={"processed": 7})) as ingest:
         response = _client().post(
@@ -39,9 +40,42 @@ def test_admin_ingestion_run_accepts_valid_token_and_waits(admin_token):
     ingest.assert_awaited_once_with("default-tenant", full_reindex=False)
 
 
+def test_admin_ingestion_run_enqueues_a_job(admin_token):
+    status = MagicMock(running=False, sources=["mysql"])
+    with patch("app.main.get_ingestion_status", new=AsyncMock(return_value=status)), \
+         patch("app.main.has_active_job", new=AsyncMock(return_value=False)), \
+         patch("app.main._missing_models", new=AsyncMock(return_value=[])), \
+         patch("app.main.enqueue_ingestion_job",
+               new=AsyncMock(return_value="job-1")) as enqueue:
+        response = _client().post(
+            "/admin/ingestion/run",
+            json={"fullReindex": False},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "started"
+    assert body["job_id"] == "job-1"
+    enqueue.assert_awaited_once_with("default-tenant", False)
+
+
 def test_admin_ingestion_run_rejects_when_already_running(admin_token):
     status = MagicMock(running=True, sources=["mysql"])
-    with patch("app.main.get_ingestion_status", return_value=status):
+    with patch("app.main.get_ingestion_status", new=AsyncMock(return_value=status)):
+        response = _client().post(
+            "/admin/ingestion/run",
+            json={"fullReindex": False},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    assert response.status_code == 409
+
+
+def test_admin_ingestion_run_rejects_when_a_job_is_already_queued(admin_token):
+    status = MagicMock(running=False, sources=["mysql"])
+    with patch("app.main.get_ingestion_status", new=AsyncMock(return_value=status)), \
+         patch("app.main.has_active_job", new=AsyncMock(return_value=True)):
         response = _client().post(
             "/admin/ingestion/run",
             json={"fullReindex": False},
@@ -65,7 +99,7 @@ def test_ingestion_status_returns_the_expected_structure(admin_token):
         last_result={"processed": 10},
         last_error=None,
     )
-    with patch("app.main.get_ingestion_status", return_value=status):
+    with patch("app.main.get_ingestion_status", new=AsyncMock(return_value=status)):
         response = _client().get(
             "/admin/ingestion/status",
             headers={"Authorization": f"Bearer {admin_token}"},

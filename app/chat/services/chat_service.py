@@ -744,7 +744,9 @@ async def generate_answer(
             no_result_reason = "empty_embedding"
         else:
             logger.debug("WHERE passato alla ricerca: %s", where)
-            raw_results = vector_search(tenant_id, query_embedding, where=where)
+            raw_results = await asyncio.to_thread(
+                vector_search, tenant_id, query_embedding, where=where
+            )
             documents = (raw_results.get("documents") or [[]])[0]
             metadatas = (raw_results.get("metadatas") or [[]])[0]
             distances = (raw_results.get("distances") or [[]])[0]
@@ -798,7 +800,9 @@ async def generate_answer(
     if no_result_reason:
         return await _no_result(no_result_reason)
 
-    top_indices = rerank(message, documents, metadatas, distances, top_k=TOP_K)
+    top_indices = await asyncio.to_thread(
+        rerank, message, documents, metadatas, distances, top_k=TOP_K
+    )
     if not top_indices:
         top_indices = list(range(len(documents)))[:TOP_K]
 

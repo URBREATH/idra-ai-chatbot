@@ -51,6 +51,7 @@ class Settings(BaseSettings):
 settings = Settings()
 
 from .ingestion.service import get_ingestion_status, ingest_tenant
+from .ingestion.jobs import enqueue_ingestion_job, has_active_job
 from .ingestion.sources import uses_mysql
 from .auth import UserContext, get_current_user, require_admin_user, validate_auth_configuration
 from .chat.controllers.chat_controller import router as chat_router
@@ -83,7 +84,26 @@ async def lifespan(_: FastAPI):
     except Exception as exc:
         logger.warning("chat_feedback index init failed", error=str(exc))
 
+    # Optional preload of the CPU-bound cross-encoder, so the first query does
+    # not pay the model-loading cost. Enable with RERANKER_PRELOAD=true.
+    if os.getenv("RERANKER_PRELOAD", "false").strip().lower() in ("1", "true", "yes", "on"):
+        try:
+            from .common.utils.reranker_encoder import preload_cross_encoder
+
+            loaded = await asyncio.to_thread(preload_cross_encoder)
+            logger.info("reranker_preloaded", loaded=loaded)
+        except Exception as exc:
+            logger.warning("reranker_preload_failed", error=str(exc))
+
     yield
+
+    # Close the shared HTTP connection pool.
+    try:
+        from .ollama.client import close_http_client
+
+        await close_http_client()
+    except Exception as exc:
+        logger.warning("http_client_close_failed", error=str(exc))
 
     # Export the spans still buffered before the process exits.
     tracing.shutdown()
@@ -206,6 +226,36 @@ _metrics: dict[str, int] = {
     "ingestion_runs": 0,
 }
 
+# Metrics are shared across workers through MongoDB ("memory" for tests/dev).
+METRICS_BACKEND = os.getenv("METRICS_BACKEND", "mongo").strip().lower()
+
+
+async def _inc_metric(name: str, amount: int = 1) -> None:
+    _metrics[name] = _metrics.get(name, 0) + amount
+    if METRICS_BACKEND != "mongo":
+        return
+    try:
+        db = get_database()
+        await db["app_metrics"].update_one(
+            {"_id": name}, {"$inc": {"value": amount}}, upsert=True
+        )
+    except Exception:
+        logger.debug("metric persist failed", exc_info=True)
+
+
+async def _get_metrics() -> dict[str, int]:
+    counters = dict(_metrics)
+    if METRICS_BACKEND != "mongo":
+        return counters
+    try:
+        db = get_database()
+        docs = await db["app_metrics"].find({}).to_list(length=None)
+        for doc in docs:
+            counters[str(doc["_id"])] = int(doc.get("value", 0))
+    except Exception:
+        logger.debug("metrics read failed", exc_info=True)
+    return counters
+
 @app.get("/health")
 async def health(response: Response):
     chroma_url = f"http://{settings.chroma_host}:{settings.chroma_port}/api/v2/heartbeat"
@@ -280,14 +330,6 @@ class IngestionStatusResponse(BaseModel):
     last_result: dict | None = None
     last_error: str | None = None
 
-_ingestion_tasks: set = set()
-
-async def _ingest_in_background(tenant_id: str, full_reindex: bool) -> None:
-    try:
-        await ingest_tenant(tenant_id, full_reindex=full_reindex)
-    except Exception:
-        logger.exception("ingestion_failed", tenant_id=tenant_id)
-
 async def _missing_models() -> list[str]:
     """Models required by the ingestion that Ollama does not have. Without this
     check a missing enrichment model fails silently (404 on every entity) and
@@ -309,26 +351,46 @@ async def run_ingestion(
     tenant_id: str = "default-tenant",
     _: UserContext = Depends(require_admin_user),
 ):
-    if get_ingestion_status().running:
+    current_status = await get_ingestion_status()
+    if current_status.running:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ingestion already running")
+
+    try:
+        active_job = await has_active_job()
+    except Exception:
+        active_job = False
+    if active_job:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Ingestion already queued or running")
+
     missing = await _missing_models()
     if missing:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                             detail=f"Ollama models not available: {', '.join(missing)}")
-    _metrics["ingestion_runs"] += 1
+
     if request.wait:
+        await _inc_metric("ingestion_runs")
         result = await ingest_tenant(tenant_id, full_reindex=request.fullReindex)
         return {"status": "completed", "result": result}
-    task = asyncio.create_task(_ingest_in_background(tenant_id, request.fullReindex))
-    _ingestion_tasks.add(task)
-    task.add_done_callback(_ingestion_tasks.discard)
-    return {"status": "started", "tenant_id": tenant_id, "fullReindex": request.fullReindex,
-            "sources": get_ingestion_status().sources}
+
+    try:
+        job_id = await enqueue_ingestion_job(tenant_id, request.fullReindex)
+    except Exception as exc:
+        logger.warning("ingestion_enqueue_failed", error=str(exc))
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="Ingestion queue unavailable")
+    if job_id is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="Ingestion already queued or running")
+
+    await _inc_metric("ingestion_runs")
+    return {"status": "started", "job_id": job_id, "tenant_id": tenant_id,
+            "fullReindex": request.fullReindex, "sources": current_status.sources}
 
 
 @app.get("/admin/ingestion/status")
 async def get_ingestion_status_endpoint(_: UserContext = Depends(require_admin_user)):
-    status = get_ingestion_status()
+    status = await get_ingestion_status()
     return IngestionStatusResponse(
         running=status.running,
         processed=status.processed,
@@ -384,9 +446,9 @@ async def submit_feedback(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail="rating must be 'positive' or 'negative'")
     if request.rating == "positive":
-        _metrics["feedback_positive"] += 1
+        await _inc_metric("feedback_positive")
     else:
-        _metrics["feedback_negative"] += 1
+        await _inc_metric("feedback_negative")
     logger.info("feedback_received", conversation_id=request.conversationId, rating=request.rating,
                 trace_id=request.traceId, user_id=user.user_id, auth_method=user.auth_method)
 
@@ -419,10 +481,11 @@ async def submit_feedback(
 
 @app.get("/metrics")
 async def get_metrics(_: UserContext = Depends(require_admin_user)):
-    """Expose in-memory application counters (M9 - Monitoring)."""
-    ingestion_status = get_ingestion_status()
+    """Expose application counters shared across workers (M9 - Monitoring)."""
+    ingestion_status = await get_ingestion_status()
+    counters = await _get_metrics()
     return {
-        **_metrics,
+        **counters,
         "ingestion_running": ingestion_status.running,
         "ingestion_processed": ingestion_status.processed,
         "last_ingestion": ingestion_status.last_ingestion.isoformat() if ingestion_status.last_ingestion else None,

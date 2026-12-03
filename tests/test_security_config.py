@@ -66,6 +66,8 @@ def test_compose_does_not_use_env_test_and_adds_nginx():
 
     assert ".env.test" not in compose
     assert "nginx:" in compose
+    assert "ingestion-worker:" in compose
+    assert "app.ingestion.worker" in compose
     assert "deploy/nginx/nginx.conf" in compose
     assert "deploy/nginx/certs" in compose
     assert "read_only: true" in compose

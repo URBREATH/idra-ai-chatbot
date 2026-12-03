@@ -11,8 +11,16 @@ Notes on the previous version:
 
 Tests now mock the exact call sites they exercise, keeping each test explicit.
 """
+import os
+
 import pytest
 from fastapi.testclient import TestClient
+
+# Never download/load the reranker model during the test suite.
+os.environ.setdefault("RERANKER_PRELOAD", "false")
+# Keep shared state in memory: tests must not touch a real MongoDB.
+os.environ.setdefault("INGESTION_STATUS_BACKEND", "memory")
+os.environ.setdefault("METRICS_BACKEND", "memory")
 
 
 @pytest.fixture

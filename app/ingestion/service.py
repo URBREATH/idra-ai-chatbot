@@ -4,8 +4,9 @@ import time
 import uuid
 import hashlib
 import logging
+import asyncio
 from typing import List, Dict, Any, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from dotenv import load_dotenv
 
@@ -20,6 +21,7 @@ from .sources import (
     get_deleted_dataset_ids,
     get_all_dataset_ids
 )
+from ..mongodb.client import get_database
 from ..ollama.client import generate_batch_embeddings
 from ..observability import otel, tracing
 from ..chroma.client import get_tenant_collection, reset_tenant_collection, delete_documents_from_collection, get_indexed_hashes
@@ -37,6 +39,12 @@ if not logging.getLogger().handlers:
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = int(os.getenv("INGESTION_BATCH_SIZE", 500))
+
+# Where the ingestion status is shared across workers: "mongo" (production) or
+# "memory" (single-process / tests).
+INGESTION_STATUS_BACKEND = os.getenv("INGESTION_STATUS_BACKEND", "mongo").strip().lower()
+_STATUS_COLLECTION = "ingestion_status"
+_STATUS_ID = "global"
 
 INGEST_ENTITY_TYPES = os.getenv("INGEST_ENTITY_TYPES", "Dataset,Distribution")
 _ALLOWED_TYPES = {t.strip().lower() for t in INGEST_ENTITY_TYPES.split(",") if t.strip()}
@@ -148,8 +156,59 @@ class IngestionStatus:
 _status: IngestionStatus = IngestionStatus()
 
 
-def get_ingestion_status() -> IngestionStatus:
-    return _status
+async def _load_status() -> Optional[IngestionStatus]:
+    """Read the shared status document (MongoDB) when configured."""
+    if INGESTION_STATUS_BACKEND != "mongo":
+        return None
+    try:
+        db = get_database()
+        doc = await db[_STATUS_COLLECTION].find_one({"_id": _STATUS_ID})
+    except Exception:
+        logger.debug("ingestion status read failed", exc_info=True)
+        return None
+    if not doc:
+        return None
+    return IngestionStatus(
+        running=bool(doc.get("running", False)),
+        processed=int(doc.get("processed", 0) or 0),
+        remaining=int(doc.get("remaining", 0) or 0),
+        last_ingestion=doc.get("last_ingestion"),
+        start_time=doc.get("start_time"),
+        sources=list(doc.get("sources") or list(INGEST_SOURCES)),
+        last_result=doc.get("last_result"),
+        last_error=doc.get("last_error"),
+    )
+
+
+async def _persist_status() -> None:
+    """Publish the current status to MongoDB so every worker sees it."""
+    if INGESTION_STATUS_BACKEND != "mongo":
+        return
+    try:
+        db = get_database()
+        await db[_STATUS_COLLECTION].update_one(
+            {"_id": _STATUS_ID},
+            {"$set": {
+                "running": _status.running,
+                "processed": _status.processed,
+                "remaining": _status.remaining,
+                "last_ingestion": _status.last_ingestion,
+                "start_time": _status.start_time,
+                "sources": _status.sources,
+                "last_result": _status.last_result,
+                "last_error": _status.last_error,
+                "updated_at": datetime.now(timezone.utc),
+            }},
+            upsert=True,
+        )
+    except Exception:
+        logger.debug("ingestion status persist failed", exc_info=True)
+
+
+async def get_ingestion_status() -> IngestionStatus:
+    """Return the shared ingestion status (MongoDB) or the local fallback."""
+    loaded = await _load_status()
+    return loaded if loaded is not None else _status
 
 
 def content_hash(entity: Dict[str, Any], dinfo: Optional[Dict[str, Any]] = None) -> str:
@@ -220,8 +279,8 @@ async def _process_dataset(ds: Dict[str, Any], tenant_id: str,
     return results
 
 
-def _delete_from_collection(collection, dataset_ids: List[str]) -> None:
-    delete_documents_from_collection(collection, dataset_ids)
+async def _delete_from_collection(collection, dataset_ids: List[str]) -> None:
+    await asyncio.to_thread(delete_documents_from_collection, collection, dataset_ids)
 
 
 async def _flush_to_chroma(collection, buffer: List[Dict[str, Any]], batch_num: int) -> int:
@@ -245,11 +304,17 @@ async def _flush_to_chroma(collection, buffer: List[Dict[str, Any]], batch_num: 
     metadatas = [c["metadata"] for c in buffer]
     documents = [c["document"] for c in buffer]
     empty_docs = sum(1 for d in documents if not d)
-    count_pre = collection.count()
+    count_pre = await asyncio.to_thread(collection.count)
     logger.debug(f"[upsert] batch #{batch_num}: ABOUT TO upsert {len(ids)} chunks "
                  f"(empty documents: {empty_docs}); records NOW: {count_pre}")
-    collection.upsert(ids=ids, embeddings=embeddings, metadatas=metadatas, documents=documents)
-    count_post = collection.count()
+    await asyncio.to_thread(
+        collection.upsert,
+        ids=ids,
+        embeddings=embeddings,
+        metadatas=metadatas,
+        documents=documents,
+    )
+    count_post = await asyncio.to_thread(collection.count)
     added = count_post - count_pre
     logger.debug(f"[upsert] batch #{batch_num}: DONE. before={count_pre}, after={count_post} "
                  f"(added={added}, overwritten={len(ids) - added})")
@@ -313,14 +378,14 @@ async def _index_entity(ds: Dict[str, Any], h: str, tenant_id: str, run_id: str,
 async def _run_incremental(tenant_id: str, full_reindex: bool = False,
                            run: Any = tracing.NOOP, run_id: str = "") -> Dict[str, int]:
     run_id = run_id or uuid.uuid4().hex[:12]
-    collection = get_tenant_collection(tenant_id)
-    count_start = collection.count()
+    collection = await asyncio.to_thread(get_tenant_collection, tenant_id)
+    count_start = await asyncio.to_thread(collection.count)
     logger.debug(f"[ingest] START tenant={tenant_id} full_reindex={full_reindex} "
                  f"sources={INGEST_SOURCES} | records: {count_start}")
 
     with tracing.observe_step("ingestion.read_index", as_type="tool", parent=run) as obs:
         # dataset_id -> content_hash of what is already in Chroma
-        indexed = get_indexed_hashes(collection)
+        indexed = await asyncio.to_thread(get_indexed_hashes, collection)
         logger.debug(f"[ingest] {len(indexed)} entities already in the collection")
         tracing.safe_update(obs, output={"chunks": count_start, "entities": len(indexed)})
 
@@ -330,9 +395,10 @@ async def _run_incremental(tenant_id: str, full_reindex: bool = False,
             # previous source, e.g. the old Orion ids after switching to MySQL).
             dataset_ids = list(dict.fromkeys(list(await get_all_dataset_ids(tenant_id)) + list(indexed)))
             logger.debug(f"[full_reindex] deleting {len(dataset_ids)} entities")
-            _delete_from_collection(collection, dataset_ids)
-            collection = reset_tenant_collection(tenant_id)
-            logger.debug(f"[full_reindex] records after deletion/reset: {collection.count()}")
+            await _delete_from_collection(collection, dataset_ids)
+            collection = await asyncio.to_thread(reset_tenant_collection, tenant_id)
+            logger.debug(f"[full_reindex] records after deletion/reset: "
+                         f"{await asyncio.to_thread(collection.count)}")
             tracing.safe_update(obs, output={"deleted_entities": len(dataset_ids)})
         indexed = {}
 
@@ -369,7 +435,7 @@ async def _run_incremental(tenant_id: str, full_reindex: bool = False,
                 tracing.safe_update(plan_obs, level="WARNING", status_message="sources returned no ids")
 
         if deleted_ids:
-            _delete_from_collection(collection, deleted_ids)
+            await _delete_from_collection(collection, deleted_ids)
             logger.debug(f"[ingest] deleted {len(deleted_ids)} removed at source")
             for i in deleted_ids:
                 indexed.pop(i, None)
@@ -395,7 +461,7 @@ async def _run_incremental(tenant_id: str, full_reindex: bool = False,
         changed_ids = [e.get("_id", {}).get("id") for e, _ in entities_to_index
                        if e.get("_id", {}).get("id") in indexed]
         if changed_ids:
-            _delete_from_collection(collection, changed_ids)
+            await _delete_from_collection(collection, changed_ids)
             logger.debug(f"[ingest] removed old chunks of {len(changed_ids)} changed entities")
         tracing.safe_update(plan_obs, output={
             "candidates": len(candidates), "to_index": len(entities_to_index), "unchanged": unchanged,
@@ -451,21 +517,23 @@ async def _run_incremental(tenant_id: str, full_reindex: bool = False,
         if len(buffer) >= BATCH_SIZE:
             processed_total += await _flush()
             _status.processed = processed_total
+            await _persist_status()
             buffer = []
 
     if buffer:
         processed_total += await _flush()
         _status.processed = processed_total
+        await _persist_status()
         buffer = []
 
     if stale:
         with tracing.observe_step("ingestion.remove_stale", as_type="tool", parent=run) as obs:
-            _delete_from_collection(collection, stale)
+            await _delete_from_collection(collection, stale)
             deleted_ids.extend(stale)
             logger.info(f"[ingest] removed {len(stale)} stale entities")
             tracing.safe_update(obs, output={"removed": len(stale)})
 
-    count_end = collection.count()
+    count_end = await asyncio.to_thread(collection.count)
     if processed_total == 0:
         logger.debug("[ingest] no chunks generated: NO upsert")
     else:
@@ -487,9 +555,17 @@ async def _run_incremental(tenant_id: str, full_reindex: bool = False,
 
 
 async def ingest_tenant(tenant_id: str, full_reindex: bool = False) -> Dict[str, int]:
+    # Pick up the previous run timestamp from the shared store (multi-worker).
+    persisted = await _load_status()
+    if persisted is not None and persisted.last_ingestion is not None:
+        _status.last_ingestion = persisted.last_ingestion
+
     _status.running = True
-    _status.start_time = datetime.now()
+    _status.start_time = datetime.now(timezone.utc)
+    _status.processed = 0
+    _status.remaining = 0
     _status.last_error = None
+    await _persist_status()
     run_id = uuid.uuid4().hex[:12]
     run_started = time.perf_counter()
     logger.debug(f"Starting ingestion for tenant {tenant_id}, full_reindex={full_reindex} (run {run_id})")
@@ -512,10 +588,12 @@ async def ingest_tenant(tenant_id: str, full_reindex: bool = False) -> Dict[str,
             raise
         finally:
             _status.running = False
-        _status.last_ingestion = datetime.now()
+            await _persist_status()
+        _status.last_ingestion = datetime.now(timezone.utc)
         _status.processed = result["processed"]
         _status.remaining = 0
         _status.last_result = result
+        await _persist_status()
         otel.record_ingestion(time.perf_counter() - run_started,
                               processed=result.get("processed", 0),
                               total=result.get("total_datasets", 0),

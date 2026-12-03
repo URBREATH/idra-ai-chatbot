@@ -69,10 +69,9 @@ async def test_generation_records_model_usage_and_timings(exporter):
     resp.json.return_value = {"message": {"content": "ciao"}, "prompt_eval_count": 120, "eval_count": 30,
                               "eval_duration": 1_500_000_000, "total_duration": 2_000_000_000,
                               "done_reason": "stop"}
-    with patch("httpx.AsyncClient") as cls:
-        http = AsyncMock()
-        http.post.return_value = resp
-        cls.return_value.__aenter__.return_value = http
+    http = AsyncMock()
+    http.post.return_value = resp
+    with patch("app.ollama.client.get_http_client", return_value=http):
         from app.ollama.client import generate_completion
         out = await generate_completion("hello", model="llama3.1", name="llm.answer")
     assert out == "ciao"
@@ -91,10 +90,9 @@ async def test_embedding_captures_exact_input_and_request(exporter, monkeypatch)
     resp = MagicMock()
     resp.raise_for_status = MagicMock()
     resp.json.return_value = {"embeddings": [[0.1, 0.2]], "prompt_eval_count": 7}
-    with patch("httpx.AsyncClient") as cls:
-        http = AsyncMock()
-        http.post.return_value = resp
-        cls.return_value.__aenter__.return_value = http
+    http = AsyncMock()
+    http.post.return_value = resp
+    with patch("app.ollama.client.get_http_client", return_value=http):
         from app.ollama.client import generate_embedding
         await generate_embedding("Testo esatto per l'embedding", model="mxbai-embed-large")
     span = next(s for s in _spans(exp, client) if s.name == "llm.embedding")
@@ -114,10 +112,9 @@ async def test_enrichment_captures_exact_rendered_prompt(exporter, monkeypatch):
     resp.raise_for_status = MagicMock()
     resp.json.return_value = {"message": {"content": '["occupazione", "lavoro"]'},
                               "prompt_eval_count": 11, "eval_count": 4, "done_reason": "stop"}
-    with patch("httpx.AsyncClient") as cls:
-        http = AsyncMock()
-        http.post.return_value = resp
-        cls.return_value.__aenter__.return_value = http
+    http = AsyncMock()
+    http.post.return_value = resp
+    with patch("app.ollama.client.get_http_client", return_value=http):
         from app.ingestion.semantic_enricher import enrich
         await enrich("occupazione giovanile")
     spans = _spans(exp, client)

@@ -222,20 +222,17 @@ Le seguenti milestone raccolgono gli interventi emersi dall'analisi del codice p
 
 ### Tasks
 
-* [ ] **Rimuovere le chiamate bloccanti dall'event loop `async` di FastAPI**
-  * **ChromaDB sincrono:** `app/chroma/client.py:2,13-17` usa `chromadb.HttpClient` sincrono; `app/retrieval/vector_search/searcher.py:48` chiama `collection.query(...)` direttamente dentro `generate_answer`, bloccando il worker finché Chroma non risponde. **Da fare:** incapsulare in `asyncio.to_thread(...)` o passare a un client asincrono dedicato.
-  * **Reranker CPU-bound:** `app/retrieval/reranker/reranker.py:21-25,61` esegue `CrossEncoder.predict(...)` in modo sincrono; `app/common/utils/reranker_encoder.py:9-26` carica il modello lazy alla prima query. **Da fare:** eseguire il predict in un thread pool (`asyncio.to_thread`) o su microservizio/API remota dedicata, con preload del modello allo startup.
-* [ ] **Riutilizzare il connection pool HTTP verso l'LLM**
-  * In `app/ollama/client.py` ogni chiamata apre e chiude un nuovo `httpx.AsyncClient()`: `generate_embedding` (`:130`), `generate_completion` (`:272`), `generate_batch_embeddings` (`:376` e `:436`), `list_models` (`:54`). Ogni volta si rifà handshake TCP/TLS verso TensorX/Ollama.
-  * **Da fare:** client condiviso con pool persistente e limiti configurati (`httpx.Limits`, `max_connections`, `max_keepalive_connections`), chiusura controllata nel lifespan.
-* [ ] **Scalare a più worker rimuovendo lo stato in-memory**
-  * `Dockerfile:19` avvia Uvicorn con un solo worker.
-  * `_status` dell'ingestion è in RAM di processo (`app/ingestion/service.py:136-152`).
-  * `_metrics` è in RAM di processo (`app/main.py:169-174`).
-  * **Da fare:** spostare lo stato ingestion su Redis/MongoDB, usare metriche Prometheus/OpenTelemetry aggregate, poi aumentare `--workers` o le repliche.
-* [ ] **Separare l'ingestion in un worker dedicato**
-  * Oggi `POST /admin/ingestion/run` avvia `ingest_tenant` con `asyncio.create_task` dentro il server della chat (`app/main.py:289`).
-  * **Da fare:** spostare l'ingestion in un container/job separato (worker Celery/ARQ o CronJob Kubernetes) per non degradare la latenza della chat durante elaborazioni di migliaia di record.
+* [x] **Rimuovere le chiamate bloccanti dall'event loop `async` di FastAPI**
+  * **Fatto — ChromaDB:** `generate_answer` esegue `vector_search` con `asyncio.to_thread`; anche le operazioni Chroma dell'ingestion (`get_tenant_collection`, `count`, `upsert`, `delete`, `get_indexed_hashes`, `reset_tenant_collection`) sono state spostate in thread. Nessuna nuova dipendenza.
+  * **Fatto — Reranker:** `rerank` è eseguito con `asyncio.to_thread`; aggiunto `preload_cross_encoder()` richiamabile allo startup con `RERANKER_PRELOAD=true` (default false per non scaricare il modello in test/dev).
+* [x] **Riutilizzare il connection pool HTTP verso l'LLM**
+  * **Fatto:** `app/ollama/client.py` usa un singolo `httpx.AsyncClient` condiviso (`get_http_client`) con `httpx.Limits` configurabili (`HTTP_POOL_MAX_CONNECTIONS`, `HTTP_POOL_MAX_KEEPALIVE_CONNECTIONS`, `HTTP_POOL_KEEPALIVE_EXPIRY`) e chiusura nel lifespan (`close_http_client`).
+* [x] **Scalare a più worker rimuovendo lo stato in-memory**
+  * **Fatto — ingestion status:** `_status` viene persistito nella collection MongoDB `ingestion_status` (`INGESTION_STATUS_BACKEND=mongo`), con fallback in-memory (`memory`). `get_ingestion_status` è asincrono e condiviso tra worker.
+  * **Fatto — metriche:** i contatori sono persistiti in `app_metrics` (`METRICS_BACKEND=mongo`) e `/metrics` li aggrega; fallback in-memory per test/dev.
+  * **Fatto — worker:** `UVICORN_WORKERS` configura il numero di worker Uvicorn (default 1); lo stato condiviso consente di aumentarlo.
+* [x] **Separare l'ingestion in un worker dedicato**
+  * **Fatto:** aggiunto un job queue MongoDB (`app/ingestion/jobs.py`) e un worker dedicato (`app/ingestion/worker.py`, `python -m app.ingestion.worker`) senza Celery/ARQ. `POST /admin/ingestion/run` con `wait=false` accoda un job; con `wait=true` resta sincrono. Servizio `ingestion-worker` aggiunto al `docker-compose.yml`.
 
 ### Acceptance Criteria
 

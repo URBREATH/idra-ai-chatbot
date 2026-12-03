@@ -29,6 +29,40 @@ OLLAMA_BASE_URL = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}"
 BASE_URL = OLLAMA_BASE_URL  # backward-compatible alias
 REQUEST_TIMEOUT = httpx.Timeout(connect=10.0, read=1200.0, write=30.0, pool=30.0)
 
+# One process-wide HTTP connection pool shared by every LLM call.
+HTTP_POOL_MAX_CONNECTIONS = int(os.getenv("HTTP_POOL_MAX_CONNECTIONS", "100"))
+HTTP_POOL_MAX_KEEPALIVE = int(os.getenv("HTTP_POOL_MAX_KEEPALIVE_CONNECTIONS", "20"))
+HTTP_POOL_KEEPALIVE_EXPIRY = float(os.getenv("HTTP_POOL_KEEPALIVE_EXPIRY", "30"))
+HTTP_LIMITS = httpx.Limits(
+    max_connections=HTTP_POOL_MAX_CONNECTIONS,
+    max_keepalive_connections=HTTP_POOL_MAX_KEEPALIVE,
+    keepalive_expiry=HTTP_POOL_KEEPALIVE_EXPIRY,
+)
+
+_http_client: httpx.AsyncClient | None = None
+
+
+def get_http_client() -> httpx.AsyncClient:
+    """Return the shared AsyncClient (created lazily, reused for all calls)."""
+    global _http_client
+    if _http_client is None:
+        _http_client = httpx.AsyncClient(timeout=REQUEST_TIMEOUT, limits=HTTP_LIMITS)
+    return _http_client
+
+
+async def close_http_client() -> None:
+    """Close the shared client during application shutdown."""
+    global _http_client
+    client, _http_client = _http_client, None
+    if client is not None:
+        await client.aclose()
+
+
+def reset_http_client_for_tests() -> None:
+    """Drop the shared client reference without performing I/O (tests only)."""
+    global _http_client
+    _http_client = None
+
 
 def is_external_api_enabled() -> bool:
     """True when an external API key (e.g. TensorX) is configured."""
@@ -51,18 +85,18 @@ def _auth_headers() -> dict[str, str]:
 async def list_models() -> list[str]:
     """Returns available models from external API (TensorX) or local Ollama."""
     headers = _auth_headers()
-    async with httpx.AsyncClient() as client:
-        if is_external_api_enabled():
-            base = get_api_base()
-            resp = await client.get(f"{base}/models", headers=headers, timeout=30.0)
-            resp.raise_for_status()
-            data = resp.json()
-            return [m["id"] for m in data.get("data", [])]
-        else:
-            resp = await client.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=100.0)
-            resp.raise_for_status()
-            data = resp.json()
-            return [m["name"] for m in data.get("models", [])]
+    client = get_http_client()
+    if is_external_api_enabled():
+        base = get_api_base()
+        resp = await client.get(f"{base}/models", headers=headers, timeout=30.0)
+        resp.raise_for_status()
+        data = resp.json()
+        return [m["id"] for m in data.get("data", [])]
+    else:
+        resp = await client.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=100.0)
+        resp.raise_for_status()
+        data = resp.json()
+        return [m["name"] for m in data.get("models", [])]
 
 
 def _error_detail(resp: httpx.Response) -> str:
@@ -132,32 +166,32 @@ async def generate_embedding(
         with tracing.observe_step(name, as_type="embedding", model=effective_model,
                                   input=tracing.io(text),
                                   metadata={"chars": len(text or ""), "provider": provider}) as obs:
-            async with httpx.AsyncClient() as client:
-                if is_external_api_enabled():
-                    base = get_api_base()
-                    target_url = f"{base}/embeddings"
-                    request_payload = {"model": effective_model, "input": text}
-                    data, attempt = await _post_with_retry(
-                        client,
-                        target_url,
-                        request_payload,
-                    )
-                    items = data.get("data") or []
-                    embedding = items[0].get("embedding", []) if items else []
-                    usage = data.get("usage") or {}
-                    prompt_tokens = usage.get("prompt_tokens")
-                else:
-                    target_url = f"{OLLAMA_BASE_URL}/api/embed"
-                    request_payload = {"model": effective_model, "input": text,
-                                       "truncate": True, "keep_alive": OLLAMA_KEEP_ALIVE}
-                    data, attempt = await _post_with_retry(
-                        client,
-                        target_url,
-                        request_payload,
-                    )
-                    embeddings = data.get("embeddings") or []
-                    embedding = embeddings[0] if embeddings else []
-                    prompt_tokens = data.get("prompt_eval_count")
+            client = get_http_client()
+            if is_external_api_enabled():
+                base = get_api_base()
+                target_url = f"{base}/embeddings"
+                request_payload = {"model": effective_model, "input": text}
+                data, attempt = await _post_with_retry(
+                    client,
+                    target_url,
+                    request_payload,
+                )
+                items = data.get("data") or []
+                embedding = items[0].get("embedding", []) if items else []
+                usage = data.get("usage") or {}
+                prompt_tokens = usage.get("prompt_tokens")
+            else:
+                target_url = f"{OLLAMA_BASE_URL}/api/embed"
+                request_payload = {"model": effective_model, "input": text,
+                                   "truncate": True, "keep_alive": OLLAMA_KEEP_ALIVE}
+                data, attempt = await _post_with_retry(
+                    client,
+                    target_url,
+                    request_payload,
+                )
+                embeddings = data.get("embeddings") or []
+                embedding = embeddings[0] if embeddings else []
+                prompt_tokens = data.get("prompt_eval_count")
 
             meta = {"chars": len(text or ""), "provider": provider, "endpoint": target_url,
                     "request": tracing.io(request_payload)}
@@ -274,39 +308,39 @@ async def generate_completion(
                                   model_parameters=options,
                                   input=tracing.io(messages),
                                   metadata=metadata or None) as gen:
-            async with httpx.AsyncClient() as client:
-                if is_external_api_enabled():
-                    base = get_api_base()
-                    target_url = f"{base}/chat/completions"
-                    payload = {
-                        "model": effective_model,
-                        "messages": messages,
-                        "temperature": temperature,
-                        "stream": False,
-                    }
-                    request_payload = payload
-                    data, attempt = await _post_with_retry(client, target_url, payload)
-                    choices = data.get("choices") or [{}]
-                    msg = choices[0].get("message") or {}
-                    content = msg.get("content") or ""
-                    if not content and msg.get("reasoning_content"):
-                        content = msg["reasoning_content"]
-                    finish_reason = choices[0].get("finish_reason")
-                    truncated = finish_reason == "length"
-                else:
-                    target_url = f"{OLLAMA_BASE_URL}/api/chat"
-                    payload = {
-                        "model": effective_model,
-                        "messages": messages,
-                        "stream": False,
-                        "keep_alive": OLLAMA_KEEP_ALIVE,
-                        "options": options,
-                    }
-                    request_payload = payload
-                    data, attempt = await _post_with_retry(client, target_url, payload)
-                    content = data.get("message", {}).get("content", "")
-                    finish_reason = data.get("done_reason")
-                    truncated = finish_reason == "length"
+            client = get_http_client()
+            if is_external_api_enabled():
+                base = get_api_base()
+                target_url = f"{base}/chat/completions"
+                payload = {
+                    "model": effective_model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "stream": False,
+                }
+                request_payload = payload
+                data, attempt = await _post_with_retry(client, target_url, payload)
+                choices = data.get("choices") or [{}]
+                msg = choices[0].get("message") or {}
+                content = msg.get("content") or ""
+                if not content and msg.get("reasoning_content"):
+                    content = msg["reasoning_content"]
+                finish_reason = choices[0].get("finish_reason")
+                truncated = finish_reason == "length"
+            else:
+                target_url = f"{OLLAMA_BASE_URL}/api/chat"
+                payload = {
+                    "model": effective_model,
+                    "messages": messages,
+                    "stream": False,
+                    "keep_alive": OLLAMA_KEEP_ALIVE,
+                    "options": options,
+                }
+                request_payload = payload
+                data, attempt = await _post_with_retry(client, target_url, payload)
+                content = data.get("message", {}).get("content", "")
+                finish_reason = data.get("done_reason")
+                truncated = finish_reason == "length"
 
             if isinstance(data, dict):
                 usage, meta = _generation_stats(data)
@@ -378,27 +412,27 @@ async def generate_batch_embeddings(
                                       input=tracing.io({"texts": texts, "batch_size": batch_size}),
                                       metadata={"provider": "openai", "endpoint": f"{base}/embeddings",
                                                 "characters": sum(len(t or "") for t in texts)}) as obs:
-                async with httpx.AsyncClient() as client:
-                    batches = []
-                    for i in range(0, len(texts), batch_size):
-                        batch = texts[i:i + batch_size]
-                        batches.append(batch)
-                        try:
-                            data, _ = await _post_with_retry(
-                                client,
-                                f"{base}/embeddings",
-                                {"model": effective_model, "input": batch},
-                            )
-                            items = sorted(data.get("data", []), key=lambda x: x.get("index", 0))
-                            for item in items:
-                                results.append(item.get("embedding", []))
-                            usage = data.get("usage") or {}
-                            if isinstance(usage.get("prompt_tokens"), int):
-                                total_tokens += usage["prompt_tokens"]
-                        except Exception as exc:
-                            logger.warning("Batch embedding failed (%s), falling back to one-by-one", exc)
-                            for t in batch:
-                                results.append(await generate_embedding(t, model=effective_model))
+                client = get_http_client()
+                batches = []
+                for i in range(0, len(texts), batch_size):
+                    batch = texts[i:i + batch_size]
+                    batches.append(batch)
+                    try:
+                        data, _ = await _post_with_retry(
+                            client,
+                            f"{base}/embeddings",
+                            {"model": effective_model, "input": batch},
+                        )
+                        items = sorted(data.get("data", []), key=lambda x: x.get("index", 0))
+                        for item in items:
+                            results.append(item.get("embedding", []))
+                        usage = data.get("usage") or {}
+                        if isinstance(usage.get("prompt_tokens"), int):
+                            total_tokens += usage["prompt_tokens"]
+                    except Exception as exc:
+                        logger.warning("Batch embedding failed (%s), falling back to one-by-one", exc)
+                        for t in batch:
+                            results.append(await generate_embedding(t, model=effective_model))
                 tracing.record_usage(effective_model, "embedding", input_tokens=total_tokens or None)
                 cost_details = tracing.token_cost("embedding", total_tokens or None, None,
                                                   model=effective_model)
@@ -438,29 +472,29 @@ async def generate_batch_embeddings(
                                   input=tracing.io({"texts": texts, "batch_size": batch_size}),
                                   metadata={"provider": "ollama", "endpoint": f"{OLLAMA_BASE_URL}/api/embed",
                                             "characters": sum(len(t or "") for t in texts)}) as obs:
-            async with httpx.AsyncClient() as client:
-                batches = []
-                for i in range(0, len(texts), batch_size):
-                    batch = texts[i:i + batch_size]
-                    batches.append(batch)
-                    try:
-                        data, _ = await _post_with_retry(
-                            client,
-                            f"{OLLAMA_BASE_URL}/api/embed",
-                            {"model": effective_model, "input": batch,
-                             "truncate": True, "keep_alive": OLLAMA_KEEP_ALIVE},
-                        )
-                        embs = data.get("embeddings") or []
-                        if len(embs) != len(batch):
-                            raise ValueError(f"expected {len(batch)} embeddings, got {len(embs)}")
-                        results.extend(embs)
-                        pec = data.get("prompt_eval_count")
-                        if isinstance(pec, int):
-                            total_tokens += pec
-                    except Exception as exc:
-                        logger.warning("Batch embedding failed (%s), falling back to one-by-one", exc)
-                        for t in batch:
-                            results.append(await generate_embedding(t, model=effective_model))
+            client = get_http_client()
+            batches = []
+            for i in range(0, len(texts), batch_size):
+                batch = texts[i:i + batch_size]
+                batches.append(batch)
+                try:
+                    data, _ = await _post_with_retry(
+                        client,
+                        f"{OLLAMA_BASE_URL}/api/embed",
+                        {"model": effective_model, "input": batch,
+                         "truncate": True, "keep_alive": OLLAMA_KEEP_ALIVE},
+                    )
+                    embs = data.get("embeddings") or []
+                    if len(embs) != len(batch):
+                        raise ValueError(f"expected {len(batch)} embeddings, got {len(embs)}")
+                    results.extend(embs)
+                    pec = data.get("prompt_eval_count")
+                    if isinstance(pec, int):
+                        total_tokens += pec
+                except Exception as exc:
+                    logger.warning("Batch embedding failed (%s), falling back to one-by-one", exc)
+                    for t in batch:
+                        results.append(await generate_embedding(t, model=effective_model))
             tracing.record_usage(effective_model, "embedding", input_tokens=total_tokens or None)
             cost_details = tracing.token_cost("embedding", total_tokens or None, None,
                                               model=effective_model)

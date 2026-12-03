@@ -24,3 +24,12 @@ def get_cross_encoder() -> Any | None:
     except Exception:
         _CROSS_ENCODER = None
     return _CROSS_ENCODER
+
+
+def preload_cross_encoder() -> bool:
+    """Load the cross-encoder once (blocking). Returns True when available.
+
+    Call this from the application startup inside a worker thread so the first
+    chat request does not pay the model-loading cost.
+    """
+    return get_cross_encoder() is not None
