@@ -87,8 +87,11 @@ async def _post_with_retry(client: httpx.AsyncClient, url: str, payload: dict, h
             detail = _error_detail(exc.response)
             if exc.response.status_code < 500 or attempt == RETRY_ATTEMPTS:
                 logger.error("LLM %s failed: %s", url, detail)
-                otel.add_event("error", "http.status_code", exc.response.status_code, "error.type",
-                               type(exc).__name__, "error.message", detail)
+                otel.add_event("error", **{
+                    "http.status_code": exc.response.status_code,
+                    "error.type": type(exc).__name__,
+                    "error.message": detail,
+                })
                 raise
             logger.warning("LLM %s transient %d (%s), retry %d/%d",
                            url, exc.response.status_code, detail, attempt, RETRY_ATTEMPTS - 1)
@@ -98,8 +101,10 @@ async def _post_with_retry(client: httpx.AsyncClient, url: str, payload: dict, h
         except httpx.TransportError as exc:
             if attempt == RETRY_ATTEMPTS:
                 logger.error("LLM %s unreachable: %s", url, exc)
-                otel.add_event("error", "error.type", type(exc).__name__,
-                               "error.message", str(exc)[:300])
+                otel.add_event("error", **{
+                    "error.type": type(exc).__name__,
+                    "error.message": str(exc)[:300],
+                })
                 raise
             logger.warning("LLM %s transport error (%s), retry %d/%d",
                            url, exc, attempt, RETRY_ATTEMPTS - 1)

@@ -127,3 +127,78 @@ async def test_generate_completion_logs_when_response_reaches_token_limit(caplog
 
     assert result == "Partial response"
     assert "reached the configured token limit" in caplog.text
+
+
+def _http_error_response(status_code):
+    response = MagicMock(status_code=status_code, text=f"error {status_code}", reason_phrase="Error")
+    response.json.side_effect = ValueError("not json")
+    return response
+
+
+@pytest.mark.asyncio
+async def test_post_with_retry_retries_transient_5xx(monkeypatch):
+    import httpx
+
+    from app.ollama import client as ollama_client
+
+    monkeypatch.setattr(ollama_client, "RETRY_BACKOFF", 0.0)
+    bad = _http_error_response(503)
+    bad.raise_for_status.side_effect = httpx.HTTPStatusError(
+        "503", request=httpx.Request("POST", "http://x"), response=bad
+    )
+    good = MagicMock()
+    good.raise_for_status = MagicMock()
+    good.json.return_value = {"ok": True}
+
+    http = AsyncMock()
+    http.post.side_effect = [bad, good]
+
+    data, attempt = await ollama_client._post_with_retry(http, "http://x", {})
+
+    assert data == {"ok": True}
+    assert attempt == 2
+    assert http.post.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_post_with_retry_does_not_retry_client_errors(monkeypatch):
+    import httpx
+
+    from app.ollama import client as ollama_client
+
+    monkeypatch.setattr(ollama_client, "RETRY_BACKOFF", 0.0)
+    bad = _http_error_response(400)
+    bad.raise_for_status.side_effect = httpx.HTTPStatusError(
+        "400", request=httpx.Request("POST", "http://x"), response=bad
+    )
+
+    http = AsyncMock()
+    http.post.return_value = bad
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await ollama_client._post_with_retry(http, "http://x", {})
+
+    assert http.post.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_post_with_retry_retries_transport_errors(monkeypatch):
+    import httpx
+
+    from app.ollama import client as ollama_client
+
+    monkeypatch.setattr(ollama_client, "RETRY_BACKOFF", 0.0)
+    good = MagicMock()
+    good.raise_for_status = MagicMock()
+    good.json.return_value = {"ok": True}
+
+    http = AsyncMock()
+    http.post.side_effect = [
+        httpx.ConnectError("down", request=httpx.Request("POST", "http://x")),
+        good,
+    ]
+
+    data, attempt = await ollama_client._post_with_retry(http, "http://x", {})
+
+    assert data == {"ok": True}
+    assert attempt == 2

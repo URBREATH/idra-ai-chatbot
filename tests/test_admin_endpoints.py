@@ -1,30 +1,108 @@
-import pytest
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
-def test_admin_ingestion_run_endpoint_requires_auth():
-    from app.main import app
-    from fastapi.testclient import TestClient
-    
-    client = TestClient(app)
-    response = client.post("/admin/ingestion/run", json={"fullReindex": False})
-    
-    assert response.status_code >= 400 or response.status_code == 404
+from fastapi.testclient import TestClient
 
-@pytest.mark.asyncio
-async def test_ingestion_status_returns_correct_structure():
-    expected_keys = ["running", "processed", "remaining"]
-    
-    mock_status = {
-        "running": True,
-        "processed": 534,
-        "remaining": 231
-    }
-    
-    assert all(k in mock_status for k in expected_keys)
+from app.main import app
 
-@pytest.mark.asyncio
-async def test_feedback_endpoint_accepts_rating():
-    valid_ratings = ["positive", "negative"]
-    
-    for rating in valid_ratings:
-        assert rating in valid_ratings
+
+def _client():
+    return TestClient(app)
+
+
+def test_admin_ingestion_run_requires_valid_admin_token(admin_token):
+    client = _client()
+
+    missing = client.post("/admin/ingestion/run", json={"fullReindex": False})
+    wrong = client.post(
+        "/admin/ingestion/run",
+        json={"fullReindex": False},
+        headers={"Authorization": "Bearer definitely-not-the-token"},
+    )
+
+    assert missing.status_code == 401
+    assert wrong.status_code == 403
+
+
+def test_admin_ingestion_run_accepts_valid_token_and_waits(admin_token):
+    status = MagicMock(running=False, sources=["mysql"])
+    with patch("app.main.get_ingestion_status", return_value=status), \
+         patch("app.main._missing_models", new=AsyncMock(return_value=[])), \
+         patch("app.main.ingest_tenant", new=AsyncMock(return_value={"processed": 7})) as ingest:
+        response = _client().post(
+            "/admin/ingestion/run",
+            json={"fullReindex": False, "wait": True},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "completed", "result": {"processed": 7}}
+    ingest.assert_awaited_once_with("default-tenant", full_reindex=False)
+
+
+def test_admin_ingestion_run_rejects_when_already_running(admin_token):
+    status = MagicMock(running=True, sources=["mysql"])
+    with patch("app.main.get_ingestion_status", return_value=status):
+        response = _client().post(
+            "/admin/ingestion/run",
+            json={"fullReindex": False},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+    assert response.status_code == 409
+
+
+def test_ingestion_status_returns_the_expected_structure():
+    from datetime import datetime, timezone
+
+    started = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    status = MagicMock(
+        running=True,
+        processed=534,
+        remaining=231,
+        last_ingestion=started,
+        start_time=started,
+        sources=["mysql", "mongo_nbs"],
+        last_result={"processed": 10},
+        last_error=None,
+    )
+    with patch("app.main.get_ingestion_status", return_value=status):
+        response = _client().get("/admin/ingestion/status")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["running"] is True
+    assert body["processed"] == 534
+    assert body["remaining"] == 231
+    assert body["sources"] == ["mysql", "mongo_nbs"]
+    assert body["last_ingestion"] == started.isoformat()
+    assert body["last_result"] == {"processed": 10}
+
+
+def test_feedback_accepts_valid_rating_and_rejects_invalid_one():
+    db = MagicMock()
+    collection = MagicMock()
+    collection.insert_one = AsyncMock()
+    db.__getitem__.return_value = collection
+
+    with patch("app.main.get_database", return_value=db), \
+         patch("app.main.tracing.create_score", return_value=True):
+        client = _client()
+        positive = client.post(
+            "/chat/feedback",
+            json={"conversationId": "conv-1", "rating": "positive", "traceId": "a" * 32},
+        )
+        invalid = client.post(
+            "/chat/feedback",
+            json={"conversationId": "conv-1", "rating": "meh"},
+        )
+
+    assert positive.status_code == 200
+    assert positive.json()["status"] == "received"
+    collection.insert_one.assert_awaited_once()
+
+    inserted = collection.insert_one.await_args.args[0]
+    assert inserted["conversationId"] == "conv-1"
+    assert inserted["rating"] == "positive"
+    assert inserted["expiresAt"] > inserted["createdAt"]
+
+    assert invalid.status_code == 422

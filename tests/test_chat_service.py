@@ -16,11 +16,12 @@ def test_build_prompt_injects_context_and_enforces_no_hallucination():
     assert "context" in system.lower()
 
 
-def test_build_prompt_empty_context_uses_no_result_prompt():
+def test_build_prompt_empty_context_uses_placeholder():
     from app.chat.services.chat_service import build_prompt
 
     _, prompt = build_prompt("Show datasets about air quality", "")
     assert "Show datasets about air quality" in prompt
+    assert "(no context available)" in prompt
 
 
 def test_build_prompt_includes_previous_conversation_when_available():
@@ -402,3 +403,71 @@ def test_localized_fallback_headers():
     assert "Non ho trovato" in get_closest_header("it")
     assert "Non ho trovato" in get_no_match_notice("it")
     assert "I couldn't match" in get_closest_header(None)
+
+
+def test_invented_links_returns_only_urls_absent_from_allowed_text():
+    from app.chat.services.chat_service import invented_links
+
+    allowed = "Source: https://example.org/ds1"
+    answer = "See https://example.org/ds1 and https://invented.example/evil."
+
+    assert invented_links(answer, allowed) == ["https://invented.example/evil"]
+
+
+def test_ensure_links_adds_missing_link_for_a_cited_title():
+    from app.chat.services.chat_service import ensure_links
+
+    answer = "1. Air quality dataset\n   Useful data."
+    resources = [{"title": "Air quality dataset", "url": "https://example.org/ds1"}]
+
+    result = ensure_links(answer, resources)
+
+    assert "https://example.org/ds1" in result
+
+
+def test_ensure_links_keeps_answer_when_no_resource_is_cited_and_no_fallback():
+    from app.chat.services.chat_service import ensure_links
+
+    answer = "General advice with no catalog resources."
+    resources = [{"title": "Air quality dataset", "url": "https://example.org/ds1"}]
+
+    assert ensure_links(answer, resources) == answer
+
+
+def test_list_resources_deduplicates_and_always_includes_links():
+    from app.chat.services.chat_service import list_resources
+
+    resources = [
+        {"title": "Dataset A", "url": "https://example.org/a"},
+        {"title": "Dataset A", "url": "https://example.org/a"},
+        {"title": "Dataset B", "url": "https://example.org/b"},
+    ]
+
+    result = list_resources(resources)
+
+    assert result.count("Dataset A") == 1
+    assert result.count("Dataset B") == 1
+    assert "https://example.org/a" in result
+    assert "https://example.org/b" in result
+
+
+def test_filter_by_format_returns_only_matching_resources():
+    from app.chat.services.chat_service import filter_by_format
+
+    resources = [
+        {"title": "CSV dataset", "url": "https://example.org/a", "format": ["CSV"]},
+        {"title": "JSON dataset", "url": "https://example.org/b", "format": ["JSON"]},
+    ]
+
+    result = filter_by_format(resources, "CSV")
+
+    assert "CSV dataset" in result
+    assert "JSON dataset" not in result
+
+
+def test_filter_by_format_reports_when_previous_resources_have_no_format_info():
+    from app.chat.services.chat_service import filter_by_format
+
+    result = filter_by_format([{"title": "No format", "url": "https://example.org/a"}], "CSV")
+
+    assert "don't include format information" in result

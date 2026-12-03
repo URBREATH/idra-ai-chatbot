@@ -52,10 +52,11 @@ async def test_tenant_collection_naming():
 
 
 def test_tenant_resolver_defaults_to_env_tenant():
-    from app.common.guards.tenant_guard import resolve_tenant
+    from app.common.guards.tenant_guard import DEFAULT_TENANT_ID, resolve_tenant
+
     result = resolve_tenant(x_tenant_id=None)
-    assert result  # must not be empty
-    assert isinstance(result, str)
+    assert result == DEFAULT_TENANT_ID
+    assert isinstance(result, str) and result
 
 
 def test_tenant_resolver_uses_provided_header():
@@ -84,21 +85,20 @@ def test_chat_endpoint_uses_tenant_header():
 
     mocked_answer = ChatResponse(answer="ok", sources=[])
 
-    with patch("app.main.conversation_repositories.initialize_conversation_indexes", new=AsyncMock()):
-        with patch("app.chat.controllers.chat_controller.generate_answer", new=AsyncMock(return_value=mocked_answer)):
-            with patch("app.chat.controllers.chat_controller.conversation_services.append_user_message", new=AsyncMock()):
-                with patch("app.chat.controllers.chat_controller.conversation_services.append_assistant_message", new=AsyncMock()):
-                    with TestClient(app) as client:
-                        response = client.post(
-                            "/chat",
-                            json={"message": "hello", "userId": "user-1"},
-                            headers={"X-Tenant-Id": "my-tenant", "Authorization": "Bearer user-1"},
-                        )
-    # No cross-tenant data should bleed; response must be a valid ChatResponse shape
+    with patch("app.main.conversation_repositories.initialize_conversation_indexes", new=AsyncMock()), \
+         patch("app.chat.controllers.chat_controller.generate_answer",
+               new=AsyncMock(return_value=mocked_answer)) as mock_generate:
+        with TestClient(app) as client:
+            response = client.post(
+                "/chat",
+                json={"message": "hello", "userId": "user-1"},
+                headers={"X-Tenant-Id": "my-tenant", "Authorization": "Bearer user-1"},
+            )
+
     assert response.status_code == 200
-    body = response.json()
-    assert "answer" in body
-    assert "conversationId" in body
+    assert mock_generate.await_args.kwargs["tenant_id"] == "my-tenant"
+    assert "answer" in response.json()
+    assert "conversationId" in response.json()
 
 
 def test_different_tenants_get_different_collections():

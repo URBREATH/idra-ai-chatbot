@@ -1,32 +1,66 @@
-import pytest
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import MagicMock, patch
 
-@pytest.mark.asyncio
-async def test_vector_search_filters_by_tenant():
-    mock_collection = MagicMock()
-    mock_collection.query.return_value = {
-        "ids": [["doc1", "doc2"]],
-        "distances": [[0.1, 0.2]],
-        "metadatas": [[{"tenant_id": "tenant_a", "dataset_id": "ds1"}, {"tenant_id": "tenant_a", "dataset_id": "ds2"}]]
+from app.retrieval.reranker.reranker import _distance_based_rank
+from app.retrieval.vector_search.searcher import (
+    search_for_message,
+    vector_search,
+    wants_file,
+)
+
+
+def test_wants_file_detects_format_keywords():
+    assert wants_file("I need to download the CSV file") is True
+    assert wants_file("show datasets about air quality") is False
+
+
+def test_vector_search_combines_tenant_and_entity_type_filters():
+    collection = MagicMock()
+    collection.query.return_value = {"ids": [[]], "distances": [[]], "metadatas": [[]], "documents": [[]]}
+
+    with patch("app.chroma.client.get_tenant_collection", return_value=collection):
+        vector_search("tenant_a", [0.1] * 4)
+
+    kwargs = collection.query.call_args.kwargs
+    assert kwargs["query_embeddings"] == [[0.1] * 4]
+    assert kwargs["n_results"] == 10
+    assert {"tenant_id": "tenant_a"} in kwargs["where"]["$and"]
+    assert {"entity_type": "Dataset"} in kwargs["where"]["$and"]
+
+
+def test_vector_search_keeps_extra_metadata_filters():
+    collection = MagicMock()
+    collection.query.return_value = {"ids": [[]], "distances": [[]], "metadatas": [[]], "documents": [[]]}
+
+    with patch("app.chroma.client.get_tenant_collection", return_value=collection):
+        vector_search("tenant_a", [0.1] * 4, n_results=5, where={"theme": "air_quality"})
+
+    kwargs = collection.query.call_args.kwargs
+    assert kwargs["n_results"] == 5
+    assert {"theme": "air_quality"} in kwargs["where"]["$and"]
+    assert {"entity_type": "Dataset"} in kwargs["where"]["$and"]
+
+
+def test_search_for_message_targets_distributions_for_file_requests():
+    with patch("app.retrieval.vector_search.searcher.vector_search", return_value={}) as search:
+        search_for_message("tenant_a", "download the CSV", [0.1], wanted_format="CSV")
+
+    kwargs = search.call_args.kwargs
+    assert kwargs["where"] == {
+        "entity_type": "DistributionDCAT-AP",
+        "format": {"$contains": "CSV"},
     }
-    
-    with patch("app.ollama.client.generate_embedding", new=AsyncMock(return_value=[0.1] * 1024)):
-        from app.ollama.client import generate_embedding
-        embedding = await generate_embedding("test query")
-        assert len(embedding) == 1024
 
-@pytest.mark.asyncio
-async def test_reranking_returns_top_k():
-    scores = [0.9, 0.3, 0.7, 0.1, 0.5]
-    top_k = 3
-    top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
-    
-    assert top_indices == [0, 2, 4]
 
-@pytest.mark.asyncio
-async def test_retrieval_metadata_filtering():
-    filter_fields = ["tenant_id", "theme", "publisher", "geo"]
-    
-    query_filter = {"tenant_id": "tenant_abc", "theme": "air_quality"}
-    
-    assert all(f in query_filter for f in ["tenant_id", "theme"])
+def test_search_for_message_defaults_to_datasets():
+    with patch("app.retrieval.vector_search.searcher.vector_search", return_value={}) as search:
+        search_for_message("tenant_a", "datasets about air quality", [0.1])
+
+    assert search.call_args.kwargs["where"] is None
+
+
+def test_distance_based_rank_orders_ascending_and_truncates():
+    distances = [0.9, 0.1, 0.5, 0.3]
+
+    assert _distance_based_rank(distances, top_k=2) == [1, 3]
+    assert _distance_based_rank(distances) == [1, 3, 2, 0]
+    assert _distance_based_rank([], top_k=3) == []

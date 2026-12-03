@@ -1,54 +1,31 @@
+"""Shared pytest fixtures.
+
+Keep this file small and correct: only fixtures that are actually reused.
+
+Notes on the previous version:
+- it defined a custom ``event_loop`` fixture, which recent pytest-asyncio
+  versions ignore/deprecate (``asyncio_mode = auto`` already manages loops);
+- it defined Ollama/Mongo mocks that no longer matched the real client
+  signatures (e.g. ``/api/embed`` vs ``/embeddings``), so they were unused and
+  misleading.
+
+Tests now mock the exact call sites they exercise, keeping each test explicit.
+"""
 import pytest
-import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 
-@pytest.fixture
-def event_loop():
-    loop = asyncio.new_event_loop()
-    yield loop
-    loop.close()
 
 @pytest.fixture
-def mock_chroma_client():
-    with patch("app.chroma.client.get_client") as mock_get_client:
-        mock_client = MagicMock()
-        mock_collection = MagicMock()
-        mock_client.get_or_create_collection.return_value = mock_collection
-        mock_get_client.return_value = mock_client
-        yield mock_collection
-
-@pytest.fixture
-def mock_ollama():
-    with patch("app.ollama.client.httpx.AsyncClient") as mock_client:
-        mock_instance = AsyncMock()
-        mock_response_embed = MagicMock()
-        mock_response_embed.json.return_value = {"embedding": [0.1] * 1024}
-        mock_response_embed.raise_for_status = MagicMock()
-        
-        mock_response_chat = MagicMock()
-        mock_response_chat.json.return_value = {"message": {"content": "Test response"}}
-        mock_response_chat.raise_for_status = MagicMock()
-        
-        mock_instance.__aenter__.return_value.post.side_effect = lambda url, json: mock_response_embed if "embeddings" in url else mock_response_chat
-        mock_client.return_value = mock_instance
-        yield mock_client
-
-@pytest.fixture
-def mock_mongodb():
-    with patch("app.mongodb.client.get_database") as mock_get_db:
-        mock_db = MagicMock()
-        mock_collection = MagicMock()
-        mock_cursor = MagicMock()
-        mock_cursor.to_list.return_value = [
-            {"_id": {"id": "test-dataset-1", "type": "Dataset"}, "title": "Test Dataset", "description": "A test dataset"}
-        ]
-        mock_collection.find.return_value = mock_cursor
-        mock_db.__getitem__.return_value = mock_collection
-        mock_get_db.return_value = mock_db
-        yield mock_db
-
-@pytest.fixture
-def test_client():
+def client():
+    """A plain TestClient (lifespan is only executed when used as a context manager)."""
     from app.main import app
+
     return TestClient(app)
+
+
+@pytest.fixture
+def admin_token(monkeypatch):
+    """Configure a known ADMIN_TOKEN for tests that exercise admin endpoints."""
+    token = "test-admin-token"
+    monkeypatch.setenv("ADMIN_TOKEN", token)
+    return token
