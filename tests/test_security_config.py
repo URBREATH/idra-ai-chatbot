@@ -82,3 +82,15 @@ def test_nginx_terminates_tls_and_rate_limits():
     assert "limit_req_zone" in config
     assert "location = /chat" in config
     assert "proxy_pass http://idra_app" in config
+
+
+def test_env_example_keeps_langfuse_otel_sdk_enabled():
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assignments = {
+        line.strip()
+        for line in env_example.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+
+    assert "OTEL_SDK_DISABLED=false" in assignments
+    assert "OTEL_SDK_DISABLED=true" not in assignments
