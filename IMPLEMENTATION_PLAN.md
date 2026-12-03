@@ -1,12 +1,18 @@
 # Implementation Plan
 
+> **Stato revisione:** 3 dicembre 2026.
+> **Legenda:** `[x]` = implementato e verificato nel codice; `[ ]` = da implementare; `[ ]` con nota **Parziale** = parte del lavoro è già presente ma manca il requisito di produzione.
+> La revisione ha verificato il codice reale (`app/`, `Dockerfile`, `docker-compose.yml`, `observability/`) e non solo il piano storico.
+
+---
+
 ## Milestone 1 - Infrastructure
 
 ### Tasks
 
-* [x] Initialize Python project (Poetry)
+* [x] Initialize Python project — implementato tramite `requirements.txt` (nota di revisione: nel repository non è presente `pyproject.toml`/`poetry.lock`, quindi la gestione non è Poetry).
 * [x] Configure Python
-* [x] Configure Ruff
+* [ ] Configure Ruff — nota di revisione: non è presente alcuna configurazione Ruff (`pyproject.toml`, `ruff.toml` o `.ruff.toml`) nel repository; da aggiungere.
 * [x] Configure Docker files
 * [x] Configure process manager (uvicorn)
 * [x] Configure environment management
@@ -114,6 +120,7 @@
   * **Query Rewriter (`_REWRITE_PROMPT`)**: normalizzazione in inglese per embedding ChromaDB, inclusione sinonimi open data e rephrasing positivo dei vincoli (rimozione negazioni).
   * **No-Result Architecture**: prompt unificato con separazione system/user per API chat Ollama, divieto link inventati e recupero coerente di entità dalla cronologia.
   * **Language Preservation**: direttiva di lingua (`_language_directive`) in testa al prompt di sistema per garantire risposte sempre nella lingua della domanda originale.
+  * **Guardrail applicativi**: rimozione/sostituzione dei link inventati (`invented_links`, `ensure_links`) e fallback deterministico sulle risorse più vicine (`list_resources`).
 
 ### Acceptance Criteria
 
@@ -130,6 +137,7 @@
 * [x] Tenant resolver (`app/common/guards/tenant_guard.py`)
 * [x] Collection routing
 * [x] Isolation tests
+* [x] TTL/retention GDPR per conversazioni e feedback (`expiresAt` su MongoDB)
 
 ### Acceptance Criteria
 
@@ -144,6 +152,10 @@
 * [x] Structured logging (structlog)
 * [x] Metrics collection (`GET /metrics`)
 * [x] Feedback collection (`POST /chat/feedback` con contatori)
+* [x] OpenTelemetry (traces/metrics/logs) con exporter OTLP/HTTP
+* [x] Langfuse self-hosted per tracing chat/retrieval/ingestion
+* [x] Prometheus exporter opzionale (`OTEL_METRICS_EXPORTER=prometheus`)
+* [x] SLO e regole di alert definite in `observability/slo.yaml`
 
 ### Acceptance Criteria
 
@@ -168,6 +180,151 @@
 
 ---
 
+# Production Readiness (post-prototype)
+
+Le seguenti milestone raccolgono gli interventi emersi dall'analisi del codice per portare il prototipo in **produzione aziendale multi-utente**. Ogni punto è verificato rispetto allo stato attuale del repository.
+
+---
+
+## Milestone 11 - Sicurezza e Autenticazione (bloccante per la produzione)
+
+### Tasks
+
+* [ ] **Sostituire `ADMIN_TOKEN` condiviso con OAuth2 / Keycloak JWT reale**
+  * Oggi `app/chat/controllers/chat_controller.py:33` protegge `POST /chat` con `require_admin_authorization`, un singolo token statico uguale per tutti; lo stesso vale per `GET /chat/{conversation_id}` (`:145`) e `DELETE /chat/{conversation_id}` (`:191`).
+  * `extract_user_id_from_keycloak_token` in `app/auth.py:12` esiste ma **non è collegato** a nessun endpoint.
+  * In `POST /chat` (`chat_controller.py:37`) `user_id` è `request.userId or str(uuid.uuid4())`: un identificativo fornito dal client, non verificato. In `GET`/`DELETE` il token admin viene usato come `user_id`.
+  * **Da fare:** validare il JWT Keycloak su ogni endpoint, ricavare `sub`, ruoli e `tenant_id` dai claim (non dall'header `X-Tenant-Id` libero), usare il `sub` come `user_id` per cronologia e ownership.
+* [ ] **Eliminare la decodifica JWT senza verifica della firma**
+  * In `app/auth.py:40-49`, se `KEYCLOAK_PUBLIC_KEY` manca il token viene accettato con `verify_signature: False`.
+  * **Da fare:** rendere obbligatoria la verifica della firma, supportare la rotazione chiavi via endpoint JWKS (`issuer` + `kid`), validare `aud`, `exp`, `nbf` e `iss`, e bloccare l'avvio se la configurazione di produzione è incompleta.
+* [ ] **Proteggere gli endpoint oggi esposti senza autenticazione**
+  * `GET /admin/ingestion/status` (`app/main.py:296`) non ha `Depends`.
+  * `GET /metrics` (`app/main.py:374`) non ha autenticazione.
+  * `GET /models` (`app/chat/controllers/chat_controller.py:129`) non ha autenticazione.
+  * `POST /chat/feedback` (`app/main.py:331`) non ha autenticazione.
+  * `GET /users/me` (`app/main.py:315`) è uno stub con valori hardcoded (`id="user-id"`, `roles=["USER"]`, `tenantId="tenant-id"`).
+  * **Da fare:** RBAC esplicito: ruolo `ADMIN` per `/admin/*` e `/metrics`; utente autenticato per chat/feedback/models; `GET /users/me` deve restituire i claim reali del token.
+* [ ] **CORS, HTTPS, segreti e container non-root**
+  * **CORS:** `app/main.py:94-103` legge `CORS_ORIGINS` ma il default è `*` con `allow_credentials=True`. **Parziale:** la variabile esiste, ma la configurazione di default non è sicura. Va ristretta ai soli domini del portale aziendale e va rimosso `*` quando `allow_credentials=True`.
+  * **Reverse proxy / API Gateway:** manca un livello Nginx/Traefik/Envoy/Ingress davanti all'app per TLS/HTTPS, security headers, HSTS e rate limiting per utente/IP (es. `slowapi`) contro abusi e costi LLM incontrollati.
+  * **Segreti:** `docker-compose.yml:8-9` carica `.env.test`; non c'è un Secret Manager/Vault. Le chiavi API/token non devono stare in chiaro nei file compose.
+  * **Container non-root:** `Dockerfile` non crea né usa un utente non privilegiato (`USER`).
+  * **Da fare:** proxy TLS, CORS ristretto, secret manager, `USER app` nel Dockerfile e filesystem read-only dove possibile.
+
+### Acceptance Criteria
+
+* Nessun endpoint applicativo accessibile senza un JWT Keycloak valido (tranne `/health`/`/ready`).
+* Firma JWT sempre verificata; token scaduto, audience errata o `kid` sconosciuto → 401.
+* Ruoli applicati: un utente non `ADMIN` non può accedere a `/admin/*` né a `/metrics`.
+* CORS limitato ai domini autorizzati; traffico solo HTTPS davanti al proxy.
+* Container eseguito con utente non-root e nessun segreto in chiaro nei file versionati.
+
+---
+
+## Milestone 12 - Concorrenza e Prestazioni Multi-Utente
+
+### Tasks
+
+* [ ] **Rimuovere le chiamate bloccanti dall'event loop `async` di FastAPI**
+  * **ChromaDB sincrono:** `app/chroma/client.py:2,13-17` usa `chromadb.HttpClient` sincrono; `app/retrieval/vector_search/searcher.py:48` chiama `collection.query(...)` direttamente dentro `generate_answer`, bloccando il worker finché Chroma non risponde. **Da fare:** incapsulare in `asyncio.to_thread(...)` o passare a un client asincrono dedicato.
+  * **Reranker CPU-bound:** `app/retrieval/reranker/reranker.py:21-25,61` esegue `CrossEncoder.predict(...)` in modo sincrono; `app/common/utils/reranker_encoder.py:9-26` carica il modello lazy alla prima query. **Da fare:** eseguire il predict in un thread pool (`asyncio.to_thread`) o su microservizio/API remota dedicata, con preload del modello allo startup.
+* [ ] **Riutilizzare il connection pool HTTP verso l'LLM**
+  * In `app/ollama/client.py` ogni chiamata apre e chiude un nuovo `httpx.AsyncClient()`: `generate_embedding` (`:130`), `generate_completion` (`:272`), `generate_batch_embeddings` (`:376` e `:436`), `list_models` (`:54`). Ogni volta si rifà handshake TCP/TLS verso TensorX/Ollama.
+  * **Da fare:** client condiviso con pool persistente e limiti configurati (`httpx.Limits`, `max_connections`, `max_keepalive_connections`), chiusura controllata nel lifespan.
+* [ ] **Scalare a più worker rimuovendo lo stato in-memory**
+  * `Dockerfile:19` avvia Uvicorn con un solo worker.
+  * `_status` dell'ingestion è in RAM di processo (`app/ingestion/service.py:136-152`).
+  * `_metrics` è in RAM di processo (`app/main.py:169-174`).
+  * **Da fare:** spostare lo stato ingestion su Redis/MongoDB, usare metriche Prometheus/OpenTelemetry aggregate, poi aumentare `--workers` o le repliche.
+* [ ] **Separare l'ingestion in un worker dedicato**
+  * Oggi `POST /admin/ingestion/run` avvia `ingest_tenant` con `asyncio.create_task` dentro il server della chat (`app/main.py:289`).
+  * **Da fare:** spostare l'ingestion in un container/job separato (worker Celery/ARQ o CronJob Kubernetes) per non degradare la latenza della chat durante elaborazioni di migliaia di record.
+
+### Acceptance Criteria
+
+* Sotto carico concorrente la latenza della chat non cresce per effetto di Chroma o del reranker bloccanti.
+* Un solo pool HTTP condiviso e limitato verso il provider LLM.
+* Più worker/repliche possono girare senza perdere o duplicare stato di ingestion/metriche.
+* Un run di ingestion non rallenta né satura il processo che serve la chat.
+
+---
+
+## Milestone 13 - Resilienza, Error Handling e Qualità UX
+
+### Tasks
+
+* [ ] **Gestire `429 Rate Limit`, timeout differenziati e circuit breaker**
+  * In `app/ollama/client.py:79-110` `_post_with_retry` considera transitori solo gli errori `>= 500` (`:88`): i `429 Too Many Requests` falliscono subito senza retry né backoff.
+  * `REQUEST_TIMEOUT` (`app/ollama/client.py:30`) ha `read=1200.0` (20 minuti): inadatto alla chat.
+  * **Da fare:** timeout brevi e differenziati per chat (es. 30-45s), embedding e ingestion; retry sui `429` rispettando `Retry-After` con backoff esponenziale e jitter; semaforo di concorrenza verso l'API LLM esterna; circuit breaker per rispondere rapidamente durante un outage del provider.
+* [ ] **Streaming SSE per le risposte della chat**
+  * Oggi l'utente attende 5-15 secondi senza vedere nulla finché la risposta completa non è pronta (`POST /chat` restituisce un JSON unico).
+  * **Da fare:** endpoint streaming `text/event-stream` (es. `StreamingResponse`), gestione dei token parziali, eventi di errore/termine e integrazione con i guardrail sui link.
+* [ ] **Front-end aziendale reale**
+  * La pagina servita è `app/static/index.html` (diagnostica): campo "Admin token" (`:416`), rendering con `textContent` (`:509`) che lascia visibili i markdown (`**...**`), nessun elenco conversazioni.
+  * Esiste `app/idra_chatbot_frontend.html` con una sidebar cronologia, ma è locale (`localStorage`), usa ancora un "Bearer token" manuale (`:340`) e non è servita dall'app.
+  * **Da fare:**
+    * login SSO Keycloak (Authorization Code + PKCE) al posto del campo token;
+    * rendering Markdown sicuro con sanitizzazione XSS (es. `marked` + `DOMPurify`);
+    * elenco laterale delle conversazioni dell'utente tramite `GET /conversations` + `GET/DELETE /chat/{conversation_id}`.
+
+### Acceptance Criteria
+
+* I `429` vengono ritentati rispettando `Retry-After`; nessun timeout di 20 minuti sulle richieste chat.
+* In caso di outage del provider il servizio risponde in modo controllato (circuit breaker) invece di accumulare richieste.
+* La risposta compare in streaming e il markdown è renderizzato in modo sicuro.
+* Login SSO funzionante e cronologia conversazioni recuperabile dal backend.
+
+---
+
+## Milestone 14 - Dati, Continuità Operativa e Osservabilità
+
+### Tasks
+
+* [x] **Persistenza ChromaDB**
+  * `docker-compose.yml:46-58` configura il volume persistente `chromadb_data` montato su `/data`.
+* [ ] **Backup, snapshot, retention e ripristino testato per MongoDB, MySQL e ChromaDB**
+  * **Da fare:** volumi persistenti gestiti, snapshot/backup automatici schedulati, policy di retention e procedure di restore testate per tutti i DB (MongoDB e MySQL sono esterni al compose).
+* [ ] **Alta affidabilità dei database**
+  * **Da fare:** replica/failover per MongoDB e MySQL, healthcheck dei DB, limiti di connessione e procedure di disaster recovery documentate.
+* [ ] **Healthcheck separati (`/live` vs `/ready`)**
+  * Oggi esiste solo `GET /health` (`app/main.py:176`) che interroga tutti i servizi esterni (incluso TensorX/Ollama `/models`) a ogni check.
+  * **Da fare:** `/live` leggero (solo processo vivo) per Kubernetes/liveness e `/ready` per la prontezza delle dipendenze (Mongo/Chroma/MySQL/Ollama), con timeout brevi e senza far fallire il liveness per un servizio esterno.
+* [x] **Osservabilità OpenTelemetry completa lato applicazione**
+  * `app/observability/otel.py` configura Resource, W3C propagation, semantic conventions GenAI/HTTP/DB, exporter OTLP/HTTP per traces/metrics/logs, Prometheus opzionale e auto-instrumentazione `httpx`/`pymongo`/`pymysql`.
+  * `app/observability/tracing.py` integra Langfuse (chat, retrieval, ingestion, score).
+* [x] **SLO e alert definiti**
+  * `observability/slo.yaml` contiene budget token mensile, soglie P95/P99, error rate, retrieval, ingestion, export e regole di alert.
+* [ ] **Cablaggio operativo di dashboard e alert**
+  * **Da fare:** collector OTLP + Prometheus + Grafana + Alertmanager realmente attivi, dashboard per errori 5xx, latenza P95, retrieval quality, consumo token/budget giornaliero e alert collegati a `slo.yaml`.
+* [x] **Load test eseguito**
+  * Milestone 10 marca "Load testing" come completato.
+* [ ] **Tuning post load test**
+  * **Da fare:** ripetere il load test (es. `k6` o `Locust` con 20-100 utenti concorrenti reali) dopo le modifiche di concorrenza (M12) per tarare numero di worker, limiti del connection pool, semaforo LLM e quota API del provider.
+
+### Acceptance Criteria
+
+* Backup e restore testati con RPO/RTO documentati.
+* `/live` e `/ready` distinguono correttamente processo vivo e dipendenze pronte.
+* Dashboard e alert operativi su latenza, errori, token/budget.
+* Load test post-ottimizzazioni con report e parametri di scala definiti.
+
+---
+
+## Milestone 15 - Go-Live Checklist
+
+* [ ] Autenticazione Keycloak obbligatoria su tutti gli endpoint applicativi e verifica firma JWT attiva.
+* [ ] CORS ristretto, HTTPS terminato dal proxy, rate limiting attivo, container non-root, segreti in Vault/Secret Manager.
+* [ ] ChromaDB e reranker non bloccanti; pool HTTP LLM condiviso; gestione `429`/`Retry-After` e circuit breaker.
+* [ ] Stato ingestion/metriche fuori processo; ingestion su worker separato; più worker/repliche validate.
+* [ ] Frontend con SSO, markdown sanitizzato e cronologia conversazioni da backend.
+* [ ] Backup/restore DB testati; `/live` e `/ready` presenti; dashboard e alert collegati.
+* [ ] RAGAS evaluation completata e soglie di precisione/recall soddisfatte.
+* [ ] Load test post-ottimizzazioni superato con i parametri di scala target.
+
+---
+
 # Definition of Done
 
 A release is considered complete when:
@@ -177,3 +334,4 @@ A release is considered complete when:
 * Tenant isolation validated
 * RAGAS evaluation completed
 * Monitoring operational
+* All Milestone 11-15 go-live items completed and verified in a staging environment

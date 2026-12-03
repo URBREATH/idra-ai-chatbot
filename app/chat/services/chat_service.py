@@ -151,11 +151,70 @@ def list_resources(metadatas: list,
 # (per link o per titolo) e aggiunge i link mancanti. Se la risposta non cita
 # nessuna risorsa del catalogo, viene sostituita dalle risorse piu' vicine.
 # ---------------------------------------------------------------------------
-CLOSEST_HEADER = ("I couldn't match a specific resource to your request, but these are the "
-                  "closest ones in the catalog:")
-NO_MATCH_NOTICE = ("I didn't find any resource in the catalog related to your request. The "
-                   "following suggestions are general advice, not based on case studies documented "
-                   "in the catalog:\n\n")                                 # [NEW]
+CLOSEST_HEADERS: dict[str, str] = {
+    "en": "I couldn't match a specific resource to your request, but these are the closest ones in the catalog:",
+    "it": "Non ho trovato una risorsa esattamente corrispondente alla tua richiesta, ma queste sono le più vicine nel catalogo:",
+    "es": "No pude encontrar un recurso exactamente coincidente con tu solicitud, pero estos son los más cercanos en el catálogo:",
+    "fr": "Je n'ai pas trouvé de ressource correspondant exactement à votre demande, mais voici les plus proches dans le catalogue :",
+    "de": "Ich konnte keine genau passende Ressource für Ihre Anfrage finden, aber dies sind die nächstgelegenen im Katalog:",
+    "pt": "Não encontrei um recurso exatamente correspondente ao seu pedido, mas estes são os mais próximos no catálogo:",
+    "nl": "Ik kon geen exact passende bron voor uw verzoek vinden, maar dit zijn de dichtstbijzijnde in de catalogus:",
+}
+
+NO_MATCH_NOTICES: dict[str, str] = {
+    "en": (
+        "I didn't find any resource in the catalog related to your request. The "
+        "following suggestions are general advice, not based on case studies documented "
+        "in the catalog:\n\n"
+    ),
+    "it": (
+        "Non ho trovato alcuna risorsa nel catalogo relativa alla tua richiesta. I "
+        "seguenti suggerimenti sono consigli generali, non basati su casi studio "
+        "documentati nel catalogo:\n\n"
+    ),
+    "es": (
+        "No encontré ningún recurso en el catálogo relacionado con tu solicitud. Las "
+        "siguientes sugerencias son consejos generales, no basados en casos de estudio "
+        "documentados en el catálogo:\n\n"
+    ),
+    "fr": (
+        "Je n'ai trouvé aucune ressource dans le catalogue liée à votre demande. Les "
+        "suggestions suivantes sont des conseils généraux, non basés sur des études de cas "
+        "documentées dans le catalogue :\n\n"
+    ),
+    "de": (
+        "Ich habe keine Ressource im Katalog zu Ihrer Anfrage gefunden. Die "
+        "folgenden Vorschläge sind allgemeine Hinweise und basieren nicht auf im "
+        "Katalog dokumentierten Fallstudien:\n\n"
+    ),
+    "pt": (
+        "Não encontrei nenhum recurso no catálogo relacionado ao seu pedido. As "
+        "sugestões a seguir são conselhos gerais, não baseados em estudos de caso "
+        "documentados no catálogo:\n\n"
+    ),
+    "nl": (
+        "Ik heb geen bron in de catalogus gevonden die verband houdt met uw verzoek. De "
+        "volgende suggesties zijn algemeen advies en niet gebaseerd op casestudy's in "
+        "de catalogus:\n\n"
+    ),
+}
+
+CLOSEST_HEADER = CLOSEST_HEADERS["en"]
+NO_MATCH_NOTICE = NO_MATCH_NOTICES["en"]
+
+
+def get_closest_header(lang_code: str | None = None) -> str:
+    """Restituisce l'intestazione tradotta per il fallback delle risorse più vicine."""
+    if lang_code and lang_code.lower() in CLOSEST_HEADERS:
+        return CLOSEST_HEADERS[lang_code.lower()]
+    return CLOSEST_HEADER
+
+
+def get_no_match_notice(lang_code: str | None = None) -> str:
+    """Restituisce l'avviso tradotto quando nessun caso studio NBS corrisponde."""
+    if lang_code and lang_code.lower() in NO_MATCH_NOTICES:
+        return NO_MATCH_NOTICES[lang_code.lower()]
+    return NO_MATCH_NOTICE
 
 def _ascii_words(text: str) -> set:
     """Parole di almeno 4 caratteri, minuscole e senza accenti."""
@@ -203,7 +262,8 @@ def _is_mentioned(resource: dict, answer_words: set, answer_urls: set) -> bool:
     return bool(title_words) and len(title_words & answer_words) / len(title_words) >= 0.6
 
 
-def ensure_links(answer: str, resources: list, fallback: list | None = None) -> str:
+def ensure_links(answer: str, resources: list, fallback: list | None = None,
+                 lang_code: str | None = None) -> str:
     """Aggiunge il link a ogni risorsa citata che ne e' priva.
     Se nessuna risorsa e' citata e c'e' un fallback, restituisce le risorse piu' vicine."""
     answer_urls, answer_words = _urls(answer), _ascii_words(answer)
@@ -219,7 +279,7 @@ def ensure_links(answer: str, resources: list, fallback: list | None = None) -> 
     if not mentioned:
         if fallback:
             logger.warning("Answer cites no catalog resource: replaced with the closest resources")
-            return list_resources(fallback, header=CLOSEST_HEADER)
+            return list_resources(fallback, header=get_closest_header(lang_code), lang_code=lang_code)
         return answer
     missing = [r for r in mentioned
                if _resource_url(r) and _resource_url(r).rstrip(".,;:!?/") not in answer_urls]
@@ -228,6 +288,38 @@ def ensure_links(answer: str, resources: list, fallback: list | None = None) -> 
     logger.debug("Links added by code: %s", [r.get("title") for r in missing])
     lines = [f"- {r.get('title') or 'Untitled'}: {_resource_url(r)}" for r in missing]
     return answer.rstrip() + "\n\nLinks:\n" + "\n".join(lines)
+
+
+_NUMBERED_ITEM_RE = re.compile(r"^\s*\d+[\.\)]\s+(.+?)\s*$")
+
+
+def _clean_extracted_title(raw: str) -> str:
+    title = raw.strip()
+    if "http://" in title or "https://" in title:
+        title = re.split(r"https?://", title, maxsplit=1)[0].strip()
+    title = title.strip("*_`\"' ").rstrip(":-–— ").strip("*_` ")
+    return title
+
+
+def _sync_source_titles(answer: str, sources: list) -> None:
+    """Aggiorna i titoli in `sources` usando i titoli tradotti dall'LLM nella risposta."""
+    if not answer or not sources:
+        return
+    url_to_title: dict[str, str] = {}
+    current_title = ""
+    for line in answer.splitlines():
+        match = _NUMBERED_ITEM_RE.match(line)
+        if match:
+            candidate = _clean_extracted_title(match.group(1))
+            if candidate:
+                current_title = candidate
+        if current_title:
+            for url in _urls(line):
+                url_to_title.setdefault(url, current_title)
+    for src in sources:
+        src_url = (getattr(src, "url", None) or "").rstrip(".,;:!?/")
+        if src_url and src_url in url_to_title:
+            src.title = url_to_title[src_url]
 
 
 # is_nbs_question is imported from app.instructions.nbs_instructions
@@ -458,7 +550,9 @@ def _language_directive(lang_code: str | None) -> str:
         return ""
     return (
         f'The user message language was identified as ISO 639-1 code "{lang_code}". '
-        "You MUST write the entire answer exclusively in that language. Ignore the "
+        "You MUST write the entire answer exclusively in that language — including "
+        "translating dataset titles, descriptions, and field labels from any other "
+        "language (keep only URLs, codes, and proper acronyms verbatim). Ignore the "
         "language of the context and conversation history.\n\n"
     )
 
@@ -802,21 +896,21 @@ async def generate_answer(
             tracing.safe_update(g, output=tracing.io(answer), level="WARNING",
                                 status_message="nbs: no relevant catalog resource",
                                 metadata={"nbs_decision": nbs_decision, "cited": cited})
-            final = NO_MATCH_NOTICE + answer.strip()
+            final = get_no_match_notice(lang_code) + answer.strip()
             general_advice = True
         else:
             general_advice = False
             bad = invented_links(answer, allowed_text)
             if bad:
                 logger.warning("Invented links removed: %s", bad)
-                answer = list_resources(top_metadatas, header=CLOSEST_HEADER, lang_code=lang_code)
+                answer = list_resources(top_metadatas, header=get_closest_header(lang_code), lang_code=lang_code)
 
             forced = bool(nbs and any(w in answer.lower() for w in ("potentially help", "main objective is not",
                                                                      "potrebbe potenzialmente aiutare", "obiettivo principale non")))
             if forced:
                 logger.warning("Forced NBS relevance: answer replaced")
-                answer = list_resources(current, header=CLOSEST_HEADER, lang_code=lang_code)
-            answer = ensure_links(answer, current + previous, fallback=current)
+                answer = list_resources(current, header=get_closest_header(lang_code), lang_code=lang_code)
+            answer = ensure_links(answer, current + previous, fallback=current, lang_code=lang_code)
             tracing.fact(invented_links=len(bad or []), forced_nbs_relevance=forced)
             tracing.safe_update(g, output=tracing.io(answer),
                                 level="WARNING" if (bad or forced) else None,
@@ -825,6 +919,7 @@ async def generate_answer(
 
     if general_advice:
         return await _respond(final, [], resources=[], exit_path="nbs_general_advice")
+    _sync_source_titles(answer, sources)
     exit_path = "forced_nbs_relevance" if forced else ("invented_links_fallback" if bad else "normal")
     return await _respond(answer, sources,
                           resources=compact_resources(top_metadatas, answer),   # [CHANGED]

@@ -2,9 +2,9 @@
 config.py — Central configuration: NGSI field labels, format normalization,
 and the system prompts used by the chatbot.
 
-Language policy: the catalog data is in English, but the assistant must reply in
-the user's language whenever it can be reliably detected, and default to English
-otherwise. The resource content is translated into the user's language when shown.
+Language policy: catalog data may be in any European language, and the assistant
+must reply in the user's language whenever it can be reliably detected (defaulting
+to English otherwise), translating resource titles and descriptions into the user's language.
 """
 from typing import Dict, List
 

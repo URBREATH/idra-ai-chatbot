@@ -1,1 +1,1 @@
-Use ONLY the resources listed above. Copy every title and URL exactly as written; do not invent, modify, or omit any part of a link.
+Use ONLY the resources listed above. Write the entire answer — including every resource title, description, and field label — in the user's language, translating any foreign-language titles. Copy every URL verbatim as written; do not invent, modify, or omit any part of a link.

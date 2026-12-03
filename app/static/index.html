@@ -250,6 +250,45 @@
 
     .message.error .bubble { border-color: rgba(255, 140, 125, .5); color: var(--danger); }
 
+    .answer-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .copy-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      transition: border-color .15s, color .15s, background .15s;
+    }
+
+    .copy-btn svg {
+      width: 14px;
+      height: 14px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .copy-btn:hover { border-color: var(--accent); color: var(--ink); }
+    .copy-btn.copied {
+      border-color: var(--accent-2);
+      color: var(--accent-2);
+      background: rgba(101, 199, 160, .12);
+    }
+
     .feedback {
       display: flex;
       align-items: center;
@@ -471,6 +510,35 @@
 
       article.append(meta, bubble);
 
+      if (role === "assistant" && !isError && content) {
+        const COPY_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+        const CHECK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+        const actions = document.createElement("div");
+        actions.className = "answer-actions";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "copy-btn";
+        copyBtn.innerHTML = COPY_ICON;
+        copyBtn.title = "Copia risposta";
+        copyBtn.setAttribute("aria-label", "Copia risposta");
+        let resetTimer = null;
+        copyBtn.addEventListener("click", async () => {
+          const ok = await copyText(content);
+          if (!ok) return;
+          copyBtn.innerHTML = CHECK_ICON;
+          copyBtn.title = "Copiato!";
+          copyBtn.classList.add("copied");
+          if (resetTimer) clearTimeout(resetTimer);
+          resetTimer = setTimeout(() => {
+            copyBtn.innerHTML = COPY_ICON;
+            copyBtn.title = "Copia risposta";
+            copyBtn.classList.remove("copied");
+          }, 2000);
+        });
+        actions.append(copyBtn);
+        article.append(actions);
+      }
+
       if (sources.length) {
         const sourceGrid = document.createElement("div");
         sourceGrid.className = "sources";
@@ -499,6 +567,28 @@
 
       elements.messages.append(article);
       elements.messages.scrollTop = elements.messages.scrollHeight;
+    }
+
+    async function copyText(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch {}
+      }
+      const helper = document.createElement("textarea");
+      helper.value = text;
+      helper.setAttribute("readonly", "");
+      helper.style.position = "fixed";
+      helper.style.opacity = "0";
+      document.body.append(helper);
+      helper.select();
+      let copied = false;
+      try {
+        copied = document.execCommand("copy");
+      } catch {}
+      helper.remove();
+      return copied;
     }
 
     // Thumbs up/down -> POST /chat/feedback -> Langfuse score "user_feedback"

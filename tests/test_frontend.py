@@ -11,3 +11,6 @@ def test_frontend_is_served_at_root():
     assert "Idra Chat" in response.text
     assert 'JSON.stringify(payload)' in response.text
     assert 'id="prompt"' in response.text
+    assert 'copy-btn' in response.text
+    assert 'aria-label", "Copia risposta"' in response.text
+    assert 'copyText(' in response.text

@@ -332,3 +332,73 @@ async def test_generate_answer_raises_400_for_unknown_model():
 
     assert exc.value.status_code == 400
     assert "not found" in str(exc.value.detail)
+
+
+def test_build_prompt_instructs_translating_foreign_titles():
+    from app.chat.services.chat_service import build_prompt
+
+    system, prompt = build_prompt(
+        "Mostrami i dataset sulla popolazione anziana",
+        "Title: Bevolkingsverandering\nLink: https://example.org/ds1",
+        lang_code="it",
+    )
+
+    assert "translating dataset titles" in system.lower()
+    assert "translate" in prompt.lower() or "translating" in prompt.lower()
+    assert "copy every title" not in prompt.lower()
+
+
+@pytest.mark.asyncio
+async def test_generate_answer_syncs_translated_titles_to_sources():
+    mock_collection = MagicMock()
+    mock_collection.query.return_value = {
+        "ids": [["doc1", "doc2"]],
+        "distances": [[0.1, 0.2]],
+        "metadatas": [[
+            {
+                "tenant_id": "tenant_a",
+                "dataset_id": "ds1",
+                "title": "Bevolkingsverandering",
+                "url": "https://ec.europa.eu/eurostat/demo_r_gind3",
+            },
+            {
+                "tenant_id": "tenant_a",
+                "dataset_id": "ds2",
+                "title": "Πληθυσμός την 1η Ιανουαρίου",
+                "url": "https://ec.europa.eu/eurostat/demo_r_pjanaggr3",
+            },
+        ]],
+        "documents": [["demographic change", "population by age"]],
+    }
+    translated_answer = (
+        "Ho trovato due risorse.\n\n"
+        "1. **Cambiamento demografico**\n"
+        "   Descrive i tassi demografici.\n"
+        "   Link: https://ec.europa.eu/eurostat/demo_r_gind3\n\n"
+        "2. Popolazione al 1° gennaio\n"
+        "   Descrive la popolazione per età.\n"
+        "   Link: https://ec.europa.eu/eurostat/demo_r_pjanaggr3"
+    )
+
+    with patch("app.chroma.client.get_tenant_collection", return_value=mock_collection):
+        with patch("app.ollama.client.generate_embedding", new=AsyncMock(return_value=[0.1] * 1024)):
+            with patch("app.chat.services.chat_service.rerank", return_value=[0, 1]):
+                with patch("app.ollama.client.generate_completion", new=AsyncMock(return_value=translated_answer)):
+                    from app.chat.services.chat_service import generate_answer
+
+                    response = await generate_answer(
+                        message="Mostrami i dati sulla popolazione anziana",
+                        conversation_id=None,
+                        tenant_id="tenant_a",
+                    )
+
+    assert response.sources[0].title == "Cambiamento demografico"
+    assert response.sources[1].title == "Popolazione al 1° gennaio"
+
+
+def test_localized_fallback_headers():
+    from app.chat.services.chat_service import get_closest_header, get_no_match_notice
+
+    assert "Non ho trovato" in get_closest_header("it")
+    assert "Non ho trovato" in get_no_match_notice("it")
+    assert "I couldn't match" in get_closest_header(None)
