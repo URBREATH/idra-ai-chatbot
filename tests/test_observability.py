@@ -132,7 +132,8 @@ async def test_enrichment_captures_exact_rendered_prompt(exporter, monkeypatch):
     assert json.loads(_attr(generation, "langfuse.observation.metadata.prompt_name")) == "ingestion_semantic_enrichment"
 
 
-def test_chat_endpoint_emits_pipeline_trace(exporter):
+def test_chat_endpoint_emits_pipeline_trace(exporter, monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "t")
     exp, client = exporter
     from fastapi.testclient import TestClient
     from app.main import app
@@ -154,8 +155,7 @@ def test_chat_endpoint_emits_pipeline_trace(exporter):
          patch("app.chat.services.chat_service.vector_search", return_value=results), \
          patch("app.retrieval.reranker.reranker.get_cross_encoder", return_value=None), \
          patch("app.ollama.client.generate_completion",
-               new=AsyncMock(return_value="1. Air quality - NO2 data. http://x/ds1")), \
-         patch("app.chat.controllers.chat_controller.require_admin_authorization", return_value="t"):
+               new=AsyncMock(return_value="1. Air quality - NO2 data. http://x/ds1")):
         db.return_value.__getitem__.return_value.create_index = AsyncMock()
         with TestClient(app) as http:
             r = http.post("/chat", json={"message": "datasets about air quality in Paris",
@@ -184,19 +184,23 @@ def test_chat_endpoint_emits_pipeline_trace(exporter):
     assert {"retrieval_best_distance", "exit_path", "language", "rerank_method"} <= score_names
 
 
-def test_feedback_creates_langfuse_score(exporter):
+def test_feedback_creates_langfuse_score(exporter, monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "t")
     exp, client = exporter
     from fastapi.testclient import TestClient
     from app.main import app
 
+    headers = {"Authorization": "Bearer t"}
     with patch("app.main.conversation_repositories.initialize_conversation_indexes", new=AsyncMock()), \
          patch("app.main.get_database") as db:
         db.return_value.__getitem__.return_value.insert_one = AsyncMock()
         db.return_value.__getitem__.return_value.create_index = AsyncMock()
         with TestClient(app) as http:
             r = http.post("/chat/feedback", json={"conversationId": "conv-1", "traceId": "a" * 32,
-                                                  "rating": "negative", "comment": "wrong link"})
-            bad = http.post("/chat/feedback", json={"conversationId": "conv-1", "rating": "meh"})
+                                                  "rating": "negative", "comment": "wrong link"},
+                          headers=headers)
+            bad = http.post("/chat/feedback", json={"conversationId": "conv-1", "rating": "meh"},
+                            headers=headers)
     assert r.status_code == 200 and r.json()["langfuse"] is True
     assert bad.status_code == 422
     kwargs = client.create_score.call_args.kwargs

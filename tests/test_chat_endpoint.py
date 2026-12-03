@@ -10,8 +10,13 @@ from app.conversation.dto import ConversationHistoryDTO, ConversationMessageDTO
 
 @pytest.fixture(autouse=True)
 def admin_token(monkeypatch):
-    # auth is a plain admin token: the token value doubles as user_id
+    # ADMIN_TOKEN fallback authenticates as the fixed "admin" user.
+    monkeypatch.setenv("AUTH_MODE", "both")
     monkeypatch.setenv("ADMIN_TOKEN", "user-1")
+    monkeypatch.delenv("KEYCLOAK_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("KEYCLOAK_JWKS_URL", raising=False)
+    monkeypatch.delenv("KEYCLOAK_ISSUER", raising=False)
+    monkeypatch.delenv("KEYCLOAK_URL", raising=False)
 
 
 def _build_client():
@@ -44,7 +49,7 @@ def test_chat_endpoint_returns_200_with_answer_sources_and_conversation_id():
         message="Show datasets about air quality",
         conversation_id="uuid-123",
         tenant_id="default-tenant",
-        user_id="user-1",
+        user_id="admin",
         model=None,
     )
 
@@ -76,14 +81,22 @@ def test_chat_endpoint_generates_conversation_id_when_missing():
 def test_chat_endpoint_validates_message_field():
     with patch("app.main.conversation_repositories.initialize_conversation_indexes", new=AsyncMock()):
         with _build_client() as client:
-            response = client.post("/chat", json={"message": "", "conversationId": "uuid-123"})
+            response = client.post(
+                "/chat",
+                json={"message": "", "conversationId": "uuid-123"},
+                headers={"Authorization": "Bearer user-1"},
+            )
     assert response.status_code == 422
 
 
 def test_chat_endpoint_validates_message_max_length():
     with patch("app.main.conversation_repositories.initialize_conversation_indexes", new=AsyncMock()):
         with _build_client() as client:
-            response = client.post("/chat", json={"message": "x" * 5001})
+            response = client.post(
+                "/chat",
+                json={"message": "x" * 5001},
+                headers={"Authorization": "Bearer user-1"},
+            )
     assert response.status_code == 422
 
 
@@ -115,7 +128,7 @@ def test_chat_history_endpoint_returns_messages_for_owner():
     conversation = ConversationHistoryDTO(
         conversationId="uuid-123",
         tenantId="default-tenant",
-        userId="user-1",
+        userId="admin",
         messages=[
             ConversationMessageDTO(role="user", content="hello", createdAt=_utc_now()),
             ConversationMessageDTO(role="assistant", content="hi", createdAt=_utc_now()),

@@ -8,6 +8,13 @@ app/__pycache__/main.cpython-311.pyc
 .agent
 .env
 .env.test
+.env.production
+# TLS certificates for the reverse proxy (never commit private keys)
+deploy/nginx/certs/*
+!deploy/nginx/certs/.gitkeep
+*.pem
+*.key
+*.crt
 *dump*.json
 orion_mongo_dump.json
 docker-compose.yml

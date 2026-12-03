@@ -190,27 +190,23 @@ Le seguenti milestone raccolgono gli interventi emersi dall'analisi del codice p
 
 ### Tasks
 
-* [ ] **Sostituire `ADMIN_TOKEN` condiviso con OAuth2 / Keycloak JWT reale**
-  * Oggi `app/chat/controllers/chat_controller.py:33` protegge `POST /chat` con `require_admin_authorization`, un singolo token statico uguale per tutti; lo stesso vale per `GET /chat/{conversation_id}` (`:145`) e `DELETE /chat/{conversation_id}` (`:191`).
-  * `extract_user_id_from_keycloak_token` in `app/auth.py:12` esiste ma **non è collegato** a nessun endpoint.
-  * In `POST /chat` (`chat_controller.py:37`) `user_id` è `request.userId or str(uuid.uuid4())`: un identificativo fornito dal client, non verificato. In `GET`/`DELETE` il token admin viene usato come `user_id`.
-  * **Da fare:** validare il JWT Keycloak su ogni endpoint, ricavare `sub`, ruoli e `tenant_id` dai claim (non dall'header `X-Tenant-Id` libero), usare il `sub` come `user_id` per cronologia e ownership.
-* [ ] **Eliminare la decodifica JWT senza verifica della firma**
-  * In `app/auth.py:40-49`, se `KEYCLOAK_PUBLIC_KEY` manca il token viene accettato con `verify_signature: False`.
-  * **Da fare:** rendere obbligatoria la verifica della firma, supportare la rotazione chiavi via endpoint JWKS (`issuer` + `kid`), validare `aud`, `exp`, `nbf` e `iss`, e bloccare l'avvio se la configurazione di produzione è incompleta.
-* [ ] **Proteggere gli endpoint oggi esposti senza autenticazione**
-  * `GET /admin/ingestion/status` (`app/main.py:296`) non ha `Depends`.
-  * `GET /metrics` (`app/main.py:374`) non ha autenticazione.
-  * `GET /models` (`app/chat/controllers/chat_controller.py:129`) non ha autenticazione.
-  * `POST /chat/feedback` (`app/main.py:331`) non ha autenticazione.
-  * `GET /users/me` (`app/main.py:315`) è uno stub con valori hardcoded (`id="user-id"`, `roles=["USER"]`, `tenantId="tenant-id"`).
-  * **Da fare:** RBAC esplicito: ruolo `ADMIN` per `/admin/*` e `/metrics`; utente autenticato per chat/feedback/models; `GET /users/me` deve restituire i claim reali del token.
-* [ ] **CORS, HTTPS, segreti e container non-root**
-  * **CORS:** `app/main.py:94-103` legge `CORS_ORIGINS` ma il default è `*` con `allow_credentials=True`. **Parziale:** la variabile esiste, ma la configurazione di default non è sicura. Va ristretta ai soli domini del portale aziendale e va rimosso `*` quando `allow_credentials=True`.
-  * **Reverse proxy / API Gateway:** manca un livello Nginx/Traefik/Envoy/Ingress davanti all'app per TLS/HTTPS, security headers, HSTS e rate limiting per utente/IP (es. `slowapi`) contro abusi e costi LLM incontrollati.
-  * **Segreti:** `docker-compose.yml:8-9` carica `.env.test`; non c'è un Secret Manager/Vault. Le chiavi API/token non devono stare in chiaro nei file compose.
-  * **Container non-root:** `Dockerfile` non crea né usa un utente non privilegiato (`USER`).
-  * **Da fare:** proxy TLS, CORS ristretto, secret manager, `USER app` nel Dockerfile e filesystem read-only dove possibile.
+* [x] **Sostituire `ADMIN_TOKEN` condiviso con OAuth2 / Keycloak JWT reale**
+  * **Fatto:** `app/auth.py` ora espone `get_current_user` / `require_admin_user`. I token Keycloak sono validati e `sub`, ruoli e tenant vengono letti dai claim. `POST /chat`, `GET/DELETE /chat/{conversation_id}` usano `UserContext` (`user_id` = `sub`, `tenant_id` = claim `tenant_id`), non più `request.userId` o il token admin come identità.
+  * `AUTH_MODE` supporta `both` (Keycloak + `ADMIN_TOKEN` fallback per sviluppo), `keycloak` (solo JWT, produzione) e `admin_token` (legacy).
+  * In modalità admin fallback l'utente è il fisso `admin`; il tenant resta risolvibile da `X-Tenant-Id`/default solo per quel fallback di sviluppo.
+* [x] **Eliminare la decodifica JWT senza verifica della firma**
+  * **Fatto:** rimosso il ramo `verify_signature: False`. La verifica usa JWKS (`KEYCLOAK_ISSUER` + `KEYCLOAK_JWKS_URL`, derivato dall'issuer) con cache e rotazione chiavi (`PyJWKClient`, `lifespan=300`), oppure una `KEYCLOAK_PUBLIC_KEY` statica.
+  * Sono validati firma, `exp`, `iat`, `iss`, `aud` (opzionale via `KEYCLOAK_AUDIENCE`), `sub` e il claim tenant. `validate_auth_configuration()` blocca l'avvio se `AUTH_MODE=keycloak` non ha issuer/verifier.
+  * Aggiunta la dipendenza `cryptography` a `requirements.txt`.
+* [x] **Proteggere gli endpoint oggi esposti senza autenticazione**
+  * **Fatto:** `GET /admin/ingestion/status` e `GET /metrics` richiedono il ruolo `ADMIN` (o `ADMIN_TOKEN`); `GET /models`, `POST /chat/feedback` richiedono un utente autenticato; `GET /users/me` restituisce i claim reali (`id`, `roles`, `tenantId`). `POST /admin/ingestion/run` usa `require_admin_user`. `/health` resta pubblico.
+  * Il feedback ora salva anche `userId` e `tenantId` del chiamante.
+* [x] **CORS, HTTPS, segreti e container non-root**
+  * **Fatto — CORS:** `CORS_ORIGINS` ora è vuoto di default (solo same-origin); `CORS_ALLOW_CREDENTIALS` è configurabile e `validate_cors_configuration()` blocca l'avvio se si combina `*` con credenziali. Metodi e header consentiti sono espliciti.
+  * **Fatto — Reverse proxy:** aggiunto `nginx` in `docker-compose.yml` con configurazione `deploy/nginx/nginx.conf`: TLS (443 + redirect da 80), HTTP/2, HSTS e security headers, `limit_req` per IP su `/chat`, `/chat/feedback` e `/admin/`, `limit_conn` e timeout dedicati.
+  * **Fatto — Segreti:** rimossa la dipendenza da `.env.test`; il compose usa un env file esterno (`APP_ENV_FILE`, default `.env`, già gitignored). `.env.production` e i certificati TLS sono ignorati. Vault/Docker secrets restano l'opzione consigliata per l'infrastruttura.
+  * **Fatto — Container non-root:** `Dockerfile` crea l'utente `app` (UID/GID 10001), copia i file con `--chown=app:app` e gira con `USER app`; il compose usa `read_only: true`, `tmpfs: /tmp` e `no-new-privileges:true`.
+  * **Test:** aggiunti `tests/test_security_config.py` per CORS, Dockerfile, compose e Nginx.
 
 ### Acceptance Criteria
 

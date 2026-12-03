@@ -1,13 +1,13 @@
 import time
 import uuid
 
-from fastapi import APIRouter, Header
+from fastapi import APIRouter, Depends, Header
 from app.ollama import client as ollama_client
 
 from app.chat.dto.models import ChatRequest, ChatResponse, ConversationHistory
 from app.chat.services.chat_service import generate_answer
 from app.common.guards.tenant_guard import resolve_tenant
-from app.auth import extract_user_id_from_keycloak_token, require_admin_authorization
+from app.auth import UserContext, get_current_user
 from app.conversation import services as conversation_services
 from app.observability import otel, tracing
 
@@ -18,32 +18,32 @@ router = APIRouter()
 async def chat_endpoint(
     request: ChatRequest,
     x_tenant_id: str | None = Header(default=None),
-    authorization: str | None = Header(default=None),
+    user: UserContext = Depends(get_current_user),
 ):
     """
     Chat endpoint with conversation history persistence.
-    
-    - Extracts user ID from Keycloak JWT
+
+    - Authenticates the caller (Keycloak JWT or ADMIN_TOKEN fallback)
+    - Derives the tenant from the token (Keycloak) or the header (admin fallback)
     - Saves user message to MongoDB
     - Generates answer with context from previous messages
     - Saves assistant response to MongoDB
     - Returns answer + sources + conversation ID
     """
-    tenant_id = resolve_tenant(x_tenant_id)
-    token = require_admin_authorization(authorization)
+    tenant_id = user.tenant_id or resolve_tenant(x_tenant_id)
 
     # Use provided conversation ID or create new one
     conversation_id = request.conversationId or str(uuid.uuid4())
-    user_id = request.userId or str(uuid.uuid4())
+    user_id = user.user_id
 
     # One Langfuse trace per answer; the conversation is the Langfuse session.
-    # A random (generated) user id is not a real user: do not send it.
+    # The ADMIN_TOKEN fallback has no real end user: do not send it.
     chat_started = time.perf_counter()
     with tracing.trace_attributes(
         session_id=conversation_id,
-        user_id=request.userId or None,
+        user_id=user.user_id if user.auth_method == "keycloak" else None,
         tags=["chat", f"tenant:{tenant_id}"],
-        metadata={"tenant_id": tenant_id},
+        metadata={"tenant_id": tenant_id, "auth_method": user.auth_method},
         trace_name="chat",
     ), tracing.collect_facts() as facts:
         with tracing.observe_step(
@@ -127,7 +127,7 @@ def emit_chat_scores(root, facts: dict) -> None:
 
 
 @router.get("/models")
-async def list_available_models():
+async def list_available_models(_: UserContext = Depends(get_current_user)):
     return {"models": await ollama_client.list_models()}
 
 
@@ -135,14 +135,14 @@ async def list_available_models():
 async def get_conversation_history(
     conversation_id: str,
     x_tenant_id: str | None = Header(default=None),
-    authorization: str | None = Header(default=None),
+    user: UserContext = Depends(get_current_user),
 ):
     """
     Retrieve full conversation history for a given conversation ID.
-    Only the conversation owner can retrieve it (via userId from JWT).
+    Only the conversation owner can retrieve it (via userId from the token).
     """
-    tenant_id = resolve_tenant(x_tenant_id)
-    user_id = require_admin_authorization(authorization)
+    tenant_id = user.tenant_id or resolve_tenant(x_tenant_id)
+    user_id = user.user_id
     
     # Get conversation from MongoDB
     conversation = await conversation_services.get_conversation(
@@ -179,7 +179,7 @@ async def get_conversation_history(
 async def delete_conversation(
     conversation_id: str,
     x_tenant_id: str | None = Header(default=None),
-    authorization: str | None = Header(default=None),
+    user: UserContext = Depends(get_current_user),
 ):
     """
     Delete a conversation and all its messages (GDPR Art. 17 – right to erasure).
@@ -187,8 +187,8 @@ async def delete_conversation(
     Returns 404 if the conversation does not exist or belongs to another user.
     """
     from fastapi import HTTPException
-    tenant_id = resolve_tenant(x_tenant_id)
-    user_id = require_admin_authorization(authorization)
+    tenant_id = user.tenant_id or resolve_tenant(x_tenant_id)
+    user_id = user.user_id
 
     deleted = await conversation_services.delete_conversation(
         conversation_id=conversation_id,

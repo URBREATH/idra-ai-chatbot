@@ -27,5 +27,10 @@ def client():
 def admin_token(monkeypatch):
     """Configure a known ADMIN_TOKEN for tests that exercise admin endpoints."""
     token = "test-admin-token"
+    monkeypatch.setenv("AUTH_MODE", "both")
     monkeypatch.setenv("ADMIN_TOKEN", token)
+    monkeypatch.delenv("KEYCLOAK_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("KEYCLOAK_JWKS_URL", raising=False)
+    monkeypatch.delenv("KEYCLOAK_ISSUER", raising=False)
+    monkeypatch.delenv("KEYCLOAK_URL", raising=False)
     return token

@@ -51,7 +51,7 @@ def test_admin_ingestion_run_rejects_when_already_running(admin_token):
     assert response.status_code == 409
 
 
-def test_ingestion_status_returns_the_expected_structure():
+def test_ingestion_status_returns_the_expected_structure(admin_token):
     from datetime import datetime, timezone
 
     started = datetime(2024, 1, 1, tzinfo=timezone.utc)
@@ -66,7 +66,10 @@ def test_ingestion_status_returns_the_expected_structure():
         last_error=None,
     )
     with patch("app.main.get_ingestion_status", return_value=status):
-        response = _client().get("/admin/ingestion/status")
+        response = _client().get(
+            "/admin/ingestion/status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
 
     assert response.status_code == 200
     body = response.json()
@@ -78,22 +81,25 @@ def test_ingestion_status_returns_the_expected_structure():
     assert body["last_result"] == {"processed": 10}
 
 
-def test_feedback_accepts_valid_rating_and_rejects_invalid_one():
+def test_feedback_accepts_valid_rating_and_rejects_invalid_one(admin_token):
     db = MagicMock()
     collection = MagicMock()
     collection.insert_one = AsyncMock()
     db.__getitem__.return_value = collection
 
+    headers = {"Authorization": f"Bearer {admin_token}"}
     with patch("app.main.get_database", return_value=db), \
          patch("app.main.tracing.create_score", return_value=True):
         client = _client()
         positive = client.post(
             "/chat/feedback",
             json={"conversationId": "conv-1", "rating": "positive", "traceId": "a" * 32},
+            headers=headers,
         )
         invalid = client.post(
             "/chat/feedback",
             json={"conversationId": "conv-1", "rating": "meh"},
+            headers=headers,
         )
 
     assert positive.status_code == 200
@@ -103,6 +109,58 @@ def test_feedback_accepts_valid_rating_and_rejects_invalid_one():
     inserted = collection.insert_one.await_args.args[0]
     assert inserted["conversationId"] == "conv-1"
     assert inserted["rating"] == "positive"
+    assert inserted["userId"] == "admin"
+    assert inserted["tenantId"] == "default-tenant"
     assert inserted["expiresAt"] > inserted["createdAt"]
 
     assert invalid.status_code == 422
+
+
+def test_admin_ingestion_status_requires_admin_token(admin_token):
+    client = _client()
+
+    missing = client.get("/admin/ingestion/status")
+    wrong = client.get(
+        "/admin/ingestion/status",
+        headers={"Authorization": "Bearer wrong-token"},
+    )
+
+    assert missing.status_code == 401
+    assert wrong.status_code == 403
+
+
+def test_metrics_requires_admin_token(admin_token):
+    client = _client()
+
+    missing = client.get("/metrics")
+    authorized = client.get("/metrics", headers={"Authorization": f"Bearer {admin_token}"})
+
+    assert missing.status_code == 401
+    assert authorized.status_code == 200
+    assert "chat_requests" in authorized.json()
+
+
+def test_users_me_returns_the_authenticated_context(admin_token):
+    response = _client().get("/users/me", headers={"Authorization": f"Bearer {admin_token}"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == "admin"
+    assert body["roles"] == ["ADMIN"]
+    assert body["tenantId"] == "default-tenant"
+
+
+def test_models_requires_authentication(admin_token):
+    from unittest.mock import AsyncMock
+
+    with patch(
+        "app.chat.controllers.chat_controller.ollama_client.list_models",
+        new=AsyncMock(return_value=["llama3"]),
+    ):
+        client = _client()
+        missing = client.get("/models")
+        authorized = client.get("/models", headers={"Authorization": f"Bearer {admin_token}"})
+
+    assert missing.status_code == 401
+    assert authorized.status_code == 200
+    assert authorized.json() == {"models": ["llama3"]}

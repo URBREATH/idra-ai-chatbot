@@ -7,8 +7,13 @@ from app.chat.dto.models import ChatResponse
 
 @pytest.fixture(autouse=True)
 def admin_token(monkeypatch):
-    # auth is a plain admin token: the token value doubles as user_id
+    # ADMIN_TOKEN fallback: the token authenticates as the fixed "admin" user.
+    monkeypatch.setenv("AUTH_MODE", "both")
     monkeypatch.setenv("ADMIN_TOKEN", "user-1")
+    monkeypatch.delenv("KEYCLOAK_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("KEYCLOAK_JWKS_URL", raising=False)
+    monkeypatch.delenv("KEYCLOAK_ISSUER", raising=False)
+    monkeypatch.delenv("KEYCLOAK_URL", raising=False)
 
 
 def test_tenant_isolation_no_cross_tenant_data():

@@ -3,7 +3,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, Depends, HTTPException, Request, Response, status
+from fastapi import FastAPI, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from pydantic_settings import BaseSettings
 from pydantic import BaseModel
@@ -52,13 +52,17 @@ settings = Settings()
 
 from .ingestion.service import get_ingestion_status, ingest_tenant
 from .ingestion.sources import uses_mysql
-from .auth import require_admin_authorization
+from .auth import UserContext, get_current_user, require_admin_user, validate_auth_configuration
 from .chat.controllers.chat_controller import router as chat_router
 from .conversation import repositories as conversation_repositories
 from .observability import tracing
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Fail fast if a production-only auth mode is not configured.
+    validate_auth_configuration()
+    validate_cors_configuration()
+
     # Bootstrap traces/metrics/logs before any request is served.
     otel.setup()
     otel.instrument_libraries()
@@ -91,15 +95,44 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-cors_origins_env = os.getenv("CORS_ORIGINS", "*")
-allow_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _cors_config() -> tuple[list[str], bool]:
+    """Parse CORS settings. An empty list means same-origin only."""
+    raw = os.getenv("CORS_ORIGINS", "")
+    origins = [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
+    credentials = _env_bool("CORS_ALLOW_CREDENTIALS", True)
+    return origins, credentials
+
+
+def validate_cors_configuration() -> None:
+    """Reject the insecure ``*`` + credentials combination at startup."""
+    origins, credentials = _cors_config()
+    if "*" in origins and credentials:
+        raise RuntimeError(
+            "CORS_ORIGINS='*' cannot be combined with CORS_ALLOW_CREDENTIALS=true. "
+            "List the allowed origins explicitly or disable credentials."
+        )
+    if not origins:
+        logger.warning(
+            "CORS_ORIGINS is empty: cross-origin browser requests will be rejected "
+            "(same-origin only). Set the portal domains in production."
+        )
+
+
+allow_origins, allow_credentials = _cors_config()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allow_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],      # necessario per far passare Authorization e X-Tenant-Id
+    allow_credentials=allow_credentials,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Tenant-Id", "X-Requested-With"],
 )
 
 
@@ -274,7 +307,7 @@ async def _missing_models() -> list[str]:
 async def run_ingestion(
     request: IngestionRunRequest,
     tenant_id: str = "default-tenant",
-    _: str = Depends(require_admin_authorization),
+    _: UserContext = Depends(require_admin_user),
 ):
     if get_ingestion_status().running:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Ingestion already running")
@@ -294,7 +327,7 @@ async def run_ingestion(
 
 
 @app.get("/admin/ingestion/status")
-async def get_ingestion_status_endpoint():
+async def get_ingestion_status_endpoint(_: UserContext = Depends(require_admin_user)):
     status = get_ingestion_status()
     return IngestionStatusResponse(
         running=status.running,
@@ -313,11 +346,16 @@ class UserProfileResponse(BaseModel):
     tenantId: str
 
 @app.get("/users/me")
-async def get_user_profile():
+async def get_user_profile(
+    x_tenant_id: str | None = Header(default=None),
+    user: UserContext = Depends(get_current_user),
+):
+    from .common.guards.tenant_guard import resolve_tenant
+
     return UserProfileResponse(
-        id="user-id",
-        roles=["USER"],
-        tenantId="tenant-id"
+        id=user.user_id,
+        roles=user.roles,
+        tenantId=user.tenant_id or resolve_tenant(x_tenant_id),
     )
 
 class FeedbackRequest(BaseModel):
@@ -329,13 +367,19 @@ class FeedbackRequest(BaseModel):
     comment: str | None = None
 
 @app.post("/chat/feedback")
-async def submit_feedback(request: FeedbackRequest):
+async def submit_feedback(
+    request: FeedbackRequest,
+    x_tenant_id: str | None = Header(default=None),
+    user: UserContext = Depends(get_current_user),
+):
     """
     Record user feedback on a chat answer.
     Increments in-memory counters (exposed via /metrics), persists the rating
     to MongoDB with a 90-day TTL for GDPR compliance, and sends it to Langfuse
     as the `user_feedback` score (1 = positive, 0 = negative).
     """
+    from .common.guards.tenant_guard import resolve_tenant
+
     if request.rating not in ("positive", "negative"):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail="rating must be 'positive' or 'negative'")
@@ -344,7 +388,7 @@ async def submit_feedback(request: FeedbackRequest):
     else:
         _metrics["feedback_negative"] += 1
     logger.info("feedback_received", conversation_id=request.conversationId, rating=request.rating,
-                trace_id=request.traceId)
+                trace_id=request.traceId, user_id=user.user_id, auth_method=user.auth_method)
 
     # Persist to MongoDB (collection: chat_feedback, TTL: 90 days)
     try:
@@ -355,6 +399,8 @@ async def submit_feedback(request: FeedbackRequest):
             "traceId": request.traceId,
             "rating": request.rating,
             "comment": request.comment,
+            "userId": user.user_id,
+            "tenantId": user.tenant_id or resolve_tenant(x_tenant_id),
             "createdAt": now,
             "expiresAt": now + timedelta(days=90),
         })
@@ -372,7 +418,7 @@ async def submit_feedback(request: FeedbackRequest):
 
 
 @app.get("/metrics")
-async def get_metrics():
+async def get_metrics(_: UserContext = Depends(require_admin_user)):
     """Expose in-memory application counters (M9 - Monitoring)."""
     ingestion_status = get_ingestion_status()
     return {
